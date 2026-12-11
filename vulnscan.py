@@ -32,6 +32,7 @@ CONFIG_PATH = Path(os.environ.get("VULNSCAN_CONFIG", ROOT / "vulnscan.config.jso
 
 SEVERITIES = ["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
 RANK = {s: i for i, s in enumerate(SEVERITIES)}
+REPORT_SCHEMA = 2  # bump when the stored report format changes (older cached reports are rescanned)
 
 DEFAULTS: dict = {
     "enabled": True,
@@ -46,14 +47,21 @@ DEFAULTS: dict = {
     "block_eol_os": True,                # block images whose OS no longer gets security fixes
     "timeout_sec": 900,
     "ollama_url": "http://127.0.0.1:11434",
+    "fix_provider": "ollama",            # ollama | openai (any OpenAI-compatible API) | anthropic
+    "fix_model": "",                     # empty: ollama picks the first installed of fix_models
+    "fix_base_url": "",                  # empty: ollama_url / the provider's public endpoint
+    "fix_api_key_env": "",               # env var holding the key (default OPENAI_API_KEY / ANTHROPIC_API_KEY)
     "fix_models": ["qwen3-coder:30b", "qwen3:30b-a3b-instruct-2507-q4_K_M", "qwen4:latest"],
     "fix_num_ctx": 32768,
+    "fix_max_tokens": 16000,
+    "fix_temperature": 0.1,
+    "fix_model_timeout_sec": 900,
     "fix_max_attempts": 4,
     "fix_build_timeout_sec": 1800,
     "fix_remove_pip_at_runtime": True,
     "fix_smoke": True,                   # rebuilt image must still run before it is accepted
     "fix_smoke_seconds": 8,
-    "fix_smoke_cmd": "",   # pip-bundled CVEs: uninstall pip in the final stage
+    "fix_smoke_cmd": "",                 # command that must exit 0 in the rebuilt image
     "ignore": [],                        # [{"id": "CVE-..", "reason": "..", "expires": "YYYY-MM-DD", "image": "glob"}]
 }
 
@@ -178,6 +186,35 @@ def _cvss(v: dict) -> float | None:
     return nvd[0] if nvd else max(s for _, s in scores)
 
 
+def _cvss_vector(v: dict) -> dict:
+    cv = v.get("CVSS") or {}
+    for src in ["nvd", *[k for k in cv if k != "nvd"]]:
+        d = cv.get(src) or {}
+        vec = d.get("V3Vector") or d.get("V40Vector") or d.get("V2Vector")
+        if vec:
+            return {"cvss_vector": vec, "cvss_source": src}
+    return {"cvss_vector": "", "cvss_source": ""}
+
+
+def image_history(report: dict) -> list[dict]:
+    """The image's build history, oldest first; each layer-producing step carries its diff ID,
+    so a finding's layer can be traced to the Dockerfile instruction that created it."""
+    meta = report.get("Metadata") or {}
+    ic = meta.get("ImageConfig") or {}
+    diff_ids = list((ic.get("rootfs") or {}).get("diff_ids") or meta.get("DiffIDs") or [])
+    sizes = {l.get("DiffID"): l.get("Size") or 0 for l in meta.get("Layers") or []}
+    out, i = [], 0
+    for h in ic.get("history") or []:
+        empty = bool(h.get("empty_layer"))
+        did = "" if empty or i >= len(diff_ids) else diff_ids[i]
+        if not empty:
+            i += 1
+        out.append({"created_by": re.sub(r"\s+", " ", h.get("created_by") or "").strip()[:400],
+                    "empty": empty, "diff_id": did,
+                    "size_mb": round(sizes.get(did, 0) / 1_048_576, 1) if did else 0})
+    return out
+
+
 def os_info(report: dict) -> dict:
     o = (report.get("Metadata") or {}).get("OS") or {}
     return {"family": o.get("Family", ""), "version": o.get("Name", ""), "eol": bool(o.get("EOSL"))}
@@ -209,6 +246,12 @@ def normalize(report: dict) -> list[dict]:
                 "title": (v.get("Title") or v.get("Description") or "")[:200],
                 "url": v.get("PrimaryURL", ""),
                 "status": v.get("Status", ""),
+                "layer": (v.get("Layer") or {}).get("DiffID", ""),
+                **_cvss_vector(v),
+                "cwe": v.get("CweIDs") or [],
+                "published": (v.get("PublishedDate") or "")[:10],
+                "source": (v.get("DataSource") or {}).get("Name", ""),
+                "description": re.sub(r"\s+", " ", v.get("Description") or "")[:400],
             })
     out.sort(key=lambda f: (-RANK[f["severity"]], -(f["cvss"] or 0), f["package"], f["id"]))
     return out
@@ -296,6 +339,8 @@ def cached_findings(cfg: dict, image_id: str) -> tuple[list[dict], str, dict] | 
         rp = Path(row["report"])
         if rp.exists():
             data = json.loads(rp.read_text(encoding="utf-8"))
+            if data.get("schema", 1) < REPORT_SCHEMA:
+                return None
             return data["findings"], str(rp), data.get("os") or {}
         return None
     return None
@@ -328,8 +373,9 @@ def scan(image: str, cfg: dict, use_cache: bool = True, sbom: bool | None = None
             sp = run_trivy_sbom(cfg, image, d / f"{stamp}.cdx.json")
             sbom_path = str(sp) if sp else None
         Path(report_path).write_text(json.dumps({
-            "image": image, "image_meta": meta, "scanned_at": now.isoformat(),
-            "engine": engine, "os": osi, "counts": counts(findings), "sbom": sbom_path,
+            "schema": REPORT_SCHEMA, "image": image, "image_meta": meta,
+            "scanned_at": now.isoformat(), "engine": engine, "os": osi,
+            "counts": counts(findings), "sbom": sbom_path, "history": image_history(raw),
             "findings": findings}, indent=2), encoding="utf-8")
         with _index_path(cfg).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"image": image, "image_id": meta["id"],
@@ -456,12 +502,91 @@ def cmd_doctor(a, cfg) -> int:
     print(f"policy:  block on {cfg['fail_on']}+"
           + (" with a fix available" if cfg["fixable_only"] else "")
           + f"; {len(cfg['ignore'])} ignore entr{'y' if len(cfg['ignore']) == 1 else 'ies'}")
+    prov = cfg.get("fix_provider") or "ollama"
+    key_env = cfg.get("fix_api_key_env") or {"openai": "OPENAI_API_KEY",
+                                             "anthropic": "ANTHROPIC_API_KEY"}.get(prov, "")
+    print(f"repair:  provider {prov}, model {cfg.get('fix_model') or ('first installed of ' + ', '.join(cfg['fix_models']) if prov == 'ollama' else 'provider default')}"
+          + (f", key ${key_env} {'set' if os.environ.get(key_env) else 'NOT set'}" if key_env else "")
+          + "  (test it: vulnscan.py model-check)")
+    return 0 if ok else 2
+
+
+def _model_parser() -> argparse.ArgumentParser:
+    mp = argparse.ArgumentParser(add_help=False)
+    g = mp.add_argument_group("repair model (local or cloud)")
+    g.add_argument("--provider", choices=["ollama", "openai", "anthropic"],
+                   help="ollama (local, default) | openai (any OpenAI-compatible API, local or "
+                        "cloud) | anthropic")
+    g.add_argument("--model", help="model name/id (ollama default: first installed of fix_models; "
+                                   "anthropic default: claude-opus-5-5; openai: required)")
+    g.add_argument("--base-url", help="API endpoint, e.g. http://127.0.0.1:11434, "
+                   "https://api.openai.com/v1, http://localhost:1234/v1, https://openrouter.ai/api/v1")
+    g.add_argument("--api-key", help="API key (prefer --api-key-env: a key typed on the command "
+                                     "line ends up in shell history)")
+    g.add_argument("--api-key-env", metavar="VAR", help="environment variable holding the key "
+                   "(default OPENAI_API_KEY / ANTHROPIC_API_KEY)")
+    g.add_argument("--num-ctx", type=int, help="context window for Ollama (default fix_num_ctx)")
+    g.add_argument("--max-tokens", type=int, help="max output tokens (anthropic; default 16000)")
+    g.add_argument("--temperature", type=float, help="sampling temperature (default 0.1)")
+    g.add_argument("--model-timeout", type=int, help="seconds to wait for a reply (default 900)")
+    return mp
+
+
+def apply_model_args(a, cfg: dict) -> None:
+    """CLI model flags override the config for this run only (nothing is written to disk)."""
+    for attr, key in (("provider", "fix_provider"), ("model", "fix_model"),
+                      ("base_url", "fix_base_url"), ("api_key_env", "fix_api_key_env"),
+                      ("num_ctx", "fix_num_ctx"), ("max_tokens", "fix_max_tokens"),
+                      ("temperature", "fix_temperature"), ("model_timeout", "fix_model_timeout_sec")):
+        v = getattr(a, attr, None)
+        if v is not None:
+            cfg[key] = v
+    if getattr(a, "provider", None) and not getattr(a, "base_url", None):
+        cfg["fix_base_url"] = ""  # a provider switch must not inherit another provider's URL
+    if getattr(a, "api_key", None):
+        cfg["_api_key"] = a.api_key
+
+
+def cmd_report(a, cfg) -> int:
+    import rootcause
+    r = scan(a.image, cfg, use_cache=not a.no_cache, sbom=False)
+    dockerfile = Path(a.dockerfile) if a.dockerfile else None
+    context = Path(a.context) if a.context else (dockerfile.resolve().parent if dockerfile else None)
+    vendored = {}
+    if r["blocking"] or a.all:
+        import fixer
+        vendored = fixer.pip_vendored(a.image)
+    an = rootcause.analyze(r, cfg, dockerfile, context, vendored, include_all=a.all)
+    text = rootcause.format_report(an, details=a.details)
+    path = rootcause.save(an, cfg, text)
+    if a.json:
+        print(json.dumps(an, indent=2))
+    else:
+        print(format_result(r))
+        print(text)
+        print(f"root-cause report: {path} (+ .txt)")
+    return 0 if r["passed"] else 1
+
+
+def cmd_model_check(a, cfg) -> int:
+    import llm
+    apply_model_args(a, cfg)
+    client = llm.from_config(cfg)
+    print(f"model:   {client.describe()}")
+    secs, reply = client.ping()
+    ok = reply.get("ok") is True
+    print(f"reply:   {json.dumps(reply)} in {secs:.1f}s -> {'OK' if ok else 'unexpected reply'}")
     return 0 if ok else 2
 
 
 def main(argv: list[str] | None = None) -> int:
+    global CONFIG_PATH
     p = argparse.ArgumentParser(prog="vulnscan", description=__doc__.split("\n")[0])
+    p.add_argument("--config", help="config file (default: vulnscan.config.json next to this "
+                                    "script, or $VULNSCAN_CONFIG)")
+    p.add_argument("--no-banner", action="store_true", help="don't print the startup banner")
     sub = p.add_subparsers(dest="cmd", required=True)
+    model_args = _model_parser()
 
     s = sub.add_parser("scan", help="scan local images and apply the policy")
     s.add_argument("images", nargs="+")
@@ -479,11 +604,26 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--days", type=int, default=30)
     r.set_defaults(fn=cmd_rescan)
 
-    f = sub.add_parser("fix", help="auto-repair with a local Ollama model, rebuild, rescan, verify")
+    rp = sub.add_parser("report", help="root-cause report for an image (deterministic, no AI)")
+    rp.add_argument("image")
+    rp.add_argument("-f", "--dockerfile", help="Dockerfile the image was built from (maps layers "
+                    "to Dockerfile lines and finds the base image)")
+    rp.add_argument("--context", help="build context to search for manifests (default: the "
+                    "Dockerfile's folder)")
+    rp.add_argument("--all", action="store_true", help="analyze every finding, not only blocking ones")
+    rp.add_argument("--details", type=int, default=10, help="CVEs shown in detail (default 10)")
+    rp.add_argument("--no-cache", action="store_true")
+    rp.add_argument("--json", action="store_true")
+    rp.set_defaults(fn=cmd_report)
+
+    f = sub.add_parser("fix", parents=[model_args],
+                       help="root-cause report, then repair with a model, rebuild, rescan, verify")
     f.add_argument("image")
     f.add_argument("-f", "--dockerfile", default="Dockerfile")
     f.add_argument("--context", help="build context (default: the Dockerfile's folder)")
-    f.add_argument("--model", help="Ollama model (default: first installed of fix_models)")
+    f.add_argument("--report-only", action="store_true",
+                   help="stop after the root-cause report (no model is contacted)")
+    f.add_argument("--details", type=int, help="CVEs shown in detail in the report (default 10)")
     f.add_argument("--attempts", type=int, help="max repair attempts (default: fix_max_attempts)")
     f.add_argument("--smoke-cmd", help="command that must exit 0 inside the rebuilt image "
                    "(default: the image's own CMD must keep running)")
@@ -492,12 +632,26 @@ def main(argv: list[str] | None = None) -> int:
                    help="leave the verified image as the candidate tag only")
     f.set_defaults(fn=lambda a, cfg: __import__("fixer").cmd_fix(a, cfg))
 
+    mc = sub.add_parser("model-check", parents=[model_args],
+                        help="send a tiny request to the configured repair model")
+    mc.set_defaults(fn=cmd_model_check)
+
     sub.add_parser("db-update", help="download the vulnerability databases").set_defaults(fn=cmd_db_update)
     sub.add_parser("doctor", help="check Docker, the engine and the config").set_defaults(fn=cmd_doctor)
 
     a = p.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):  # CVE text has non-ASCII; never crash on a cp1252 pipe
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    if a.config:
+        CONFIG_PATH = Path(a.config)
+    if not (a.no_banner or getattr(a, "json", False) or os.environ.get("VULNSCAN_NO_BANNER")):
+        import banner
+        banner.show()
     try:
-        cfg = load_config()
+        cfg = load_config(CONFIG_PATH)
         if not cfg.get("enabled", True) and a.cmd == "scan":
             print("vulnscan is disabled in the config; skipping.")
             return 0
@@ -508,4 +662,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # fixer/llm/rootcause `import vulnscan`; make that this module so ScanError is one class
+    sys.modules.setdefault("vulnscan", sys.modules[__name__])
     sys.exit(main())

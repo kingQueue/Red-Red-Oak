@@ -1,4 +1,12 @@
-# local_docker_image_vuln_scanner
+# Red Red Oak — local_docker_image_vuln_scanner
+
+```
+ ____   _____  ____      ____   _____  ____       ___      _     _  __
+|  _ \ | ____||  _ \    |  _ \ | ____||  _ \     / _ \    / \   | |/ /
+| |_) ||  _|  | | | |   | |_) ||  _|  | | | |   | | | |  / _ \  | ' /
+|  _ < | |___ | |_| |   |  _ < | |___ | |_| |   | |_| | / ___ \ | . \
+|_| \_\|_____||____/    |_| \_\|_____||____/     \___/ /_/   \_\|_|\_\
+```
 
 A local replacement for GCP Artifact Analysis container scanning. Images are scanned on
 your machine **before** they are pushed, so you can turn off scanning in GCP (and stop paying
@@ -12,6 +20,12 @@ per image scanned).
 | SBOM | CycloneDX file next to every report |
 | Continuous analysis (re-check pushed images as new CVEs appear) | `python vulnscan.py rescan --days 30` (schedule it) |
 | Block deployment on bad images (Binary Authorization) | policy gate: exit code 1, and the Claude Code hook denies the push |
+| Vulnerability details: CVSS vector, CWE, affected layer, fix version | `report` / `fix`: root-cause report per package and layer |
+
+**The scan and the root-cause report are not AI.** They are scripts over known vulnerability
+sources (Trivy's databases: NVD, GitHub advisories, distro security trackers) and the image's
+own metadata, so the same image gives the same result every time. A model is only used by
+`fix`, after the report has been printed, to propose edits; the scanner then verifies them.
 
 ## Requirements
 
@@ -32,30 +46,63 @@ python vulnscan.py scan repo/app --all-tags    # every local tag
 python vulnscan.py scan myapp:dev --json       # machine-readable
 python vulnscan.py rescan --days 30            # re-scan recent images with today's CVE data
 python vulnscan.py db-update                   # pre-download the vulnerability DBs
+python vulnscan.py report myapp:dev -f Dockerfile   # root-cause report (no AI)
+python vulnscan.py model-check --provider anthropic # test a repair model/API key
 .\scan-push.ps1 REGISTRY/app:1.2.3             # scan, then push only if it passes
 ```
+
+Global options go before the command: `--config PATH` (another config file) and
+`--no-banner` (also `VULNSCAN_NO_BANNER=1`). The banner goes to stderr, so piped and `--json`
+output stays clean.
 
 Reports go to `reports/<image>/<timestamp>.json` (plus `.cdx.json` SBOM), and
 `reports/index.jsonl` keeps the history used by `rescan` and the cache.
 A result is reused for the same image ID for `cache_hours`.
 
+## Root-cause report (`report`)
+
+```powershell
+python vulnscan.py report myapp:dev -f path\to\Dockerfile [--context DIR] [--all] [--details 10] [--json]
+```
+
+Like the vulnerability detail pages in GCP, but grouped by cause. For every blocking finding:
+
+- **Where it came from:** the image layer that installed the package, whether that layer is
+  part of the base image or a step in your Dockerfile (with the Dockerfile line). The base
+  image is matched layer by layer against the `FROM` image, or estimated from the history when
+  no Dockerfile is given.
+- **Why it is there:** OS package inherited from the base image or installed by your Dockerfile;
+  a direct dependency (with the manifest file and line, such as `requirements.txt:2`); a
+  transitive dependency; a tool shipped by the base image; or a copy vendored inside pip.
+- **The fix:** the lowest version that fixes every CVE on that package, and the concrete
+  change to make.
+- **Per-CVE detail** for the worst findings: CVSS score and source, what the vector means
+  (attack vector, complexity, privileges, user interaction, impact), CWE, publish date, data
+  source, description and link.
+- **A recommended fix plan** that groups the actions (base image / OS upgrade, pins to raise,
+  constraints to add, pip removal, end-of-life OS).
+
+It is saved as `reports/<image>/rootcause-<time>.json` and `.txt`. The push hook includes a
+short version of it when it blocks a push.
+
 ## Auto-repair (`fix`)
 
 ```powershell
-python vulnscan.py fix myapp:dev -f path\to\Dockerfile [--context DIR] [--model NAME] [--attempts N]
+python vulnscan.py fix myapp:dev -f path\to\Dockerfile [--context DIR] [--attempts N] [--report-only]
 ```
 
-A local Ollama model repairs the image, and the scanner proves the repair worked:
+A model repairs the image, and the scanner proves the repair worked:
 
-1. Scan the image and collect the blocking findings.
-2. Give the model the Dockerfile, the dependency manifests in the build context
+1. Scan the image (Trivy, no AI) and collect the blocking findings.
+2. Print and save the root-cause report (no AI). `--report-only` stops here.
+3. Give the model the root-cause analysis, the Dockerfile, the dependency manifests in the build context
    (requirements.txt, package.json, go.mod, pom.xml, …), the OS and its end-of-life status,
    the image's layer history, and the findings grouped by package with their fixed versions.
-3. Apply its edits. It may only change the files it was given, inside the build context.
-4. `docker build --pull` to a candidate tag and check that it still runs (see Runtime check),
+4. Apply its edits. It may only change the files it was given, inside the build context.
+5. `docker build --pull` to a candidate tag and check that it still runs (see Runtime check),
    then rescan it and compare against the original: which CVEs are gone, which are still
    there, and which are new.
-5. If the candidate passes, retag it as the original image and keep the edits. If it made
+6. If the candidate passes, retag it as the original image and keep the edits. If it made
    progress, keep the edits and loop with what's left. If the build failed or nothing got
    better, undo that attempt and give the model the error as feedback.
 
@@ -63,8 +110,39 @@ Originals are backed up to `<context>/.vulnscan-backup/<timestamp>/`, the kept c
 printed as a diff, and a `fix-*.json` report is saved next to the scan reports.
 Exit code 0 means every blocking finding is verified gone.
 
-**Model:** `fix_models` in the config is a preference list, and the first one pulled in Ollama is
-used. The default is `qwen3-coder:30b`: code-specialized, 256K context, non-thinking (fast),
+**Choosing the model:** local by default, or any cloud API with a key. Flags override the
+config for one run; `fix_provider`, `fix_model`, `fix_base_url` and `fix_api_key_env` in the
+config set the default.
+
+```powershell
+# local Ollama (default): first installed of fix_models, or pick one
+python vulnscan.py fix myapp:dev -f Dockerfile --model qwen3-coder:30b
+# Anthropic (key from $env:ANTHROPIC_API_KEY; default model claude-opus-5-5)
+python vulnscan.py fix myapp:dev -f Dockerfile --provider anthropic --model claude-sonnet-5-5
+# OpenAI or any OpenAI-compatible API (OpenRouter, Groq, Together, Azure, Gemini's OpenAI endpoint...)
+python vulnscan.py fix myapp:dev -f Dockerfile --provider openai --model MODEL_ID
+python vulnscan.py fix myapp:dev -f Dockerfile --provider openai --base-url https://openrouter.ai/api/v1 --model MODEL_ID --api-key-env OPENROUTER_API_KEY
+# a local OpenAI-compatible server (LM Studio, vLLM, llama.cpp): no key needed
+python vulnscan.py fix myapp:dev -f Dockerfile --provider openai --base-url http://localhost:1234/v1 --model MODEL_ID
+```
+
+| Flag | Meaning |
+|---|---|
+| `--provider` | `ollama` (default), `openai` (any OpenAI-compatible API), `anthropic` |
+| `--model` | model name/id. Ollama: must be pulled. Anthropic default `claude-opus-5-5`. Required for `openai` |
+| `--base-url` | endpoint; defaults to `ollama_url`, `https://api.openai.com/v1`, `https://api.anthropic.com` |
+| `--api-key-env VAR` | environment variable that holds the key (default `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`) |
+| `--api-key KEY` | the key itself; it then sits in your shell history, so prefer the env var |
+| `--num-ctx`, `--max-tokens`, `--temperature`, `--model-timeout` | tuning |
+
+Keys are never written to the config, the reports or the logs, and are masked in API error
+messages. With a cloud provider the Dockerfile, the dependency manifests and the findings are
+sent to that provider (the run says so); nothing else from the image leaves the machine.
+`model-check` takes the same flags and sends one tiny request, to test a key or endpoint.
+Structured output is used where the API supports it (Ollama JSON schema, OpenAI
+`json_schema`, Anthropic forced tool use), with fallbacks for servers that don't.
+
+The local default is `qwen3-coder:30b`: code-specialized, 256K context, non-thinking (fast),
 and 18 GB, so it fits alongside Docker. Its context is capped at `fix_num_ctx` (32K), which is
 plenty for a Dockerfile, manifests and a grouped CVE table.
 
@@ -133,4 +211,6 @@ gcloud services disable containerscanning.googleapis.com --project PROJECT_ID
 ```powershell
 python test_vulnscan.py
 python test_fixer.py
+python test_rootcause.py
 ```
+All offline: no Docker, model or network needed.

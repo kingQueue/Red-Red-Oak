@@ -1,8 +1,10 @@
-"""Auto-repair for vulnscan: a local Ollama model proposes Dockerfile / manifest edits,
+"""Auto-repair for vulnscan: a model (local Ollama by default, or a cloud API) proposes
+Dockerfile / manifest edits,
 the image is rebuilt and rescanned, and the fix is kept only when the rescan proves the
 blocking vulnerabilities are gone.
 
-Loop (up to fix_max_attempts):
+Before any model is involved, the image is scanned (Trivy, deterministic) and a root-cause
+report is printed and saved (rootcause.py, deterministic). Then the loop (up to fix_max_attempts):
   1. give the model the Dockerfile, the dependency manifests in the build context, the
      image's OS and layer history, and the blocking findings grouped by package
   2. apply its edits (only to those files, only inside the build context)
@@ -20,10 +22,10 @@ import difflib
 import json
 import re
 import shutil
-import urllib.error
-import urllib.request
 from pathlib import Path
 
+import llm
+import rootcause
 import vulnscan
 from vulnscan import RANK, ScanError
 
@@ -87,50 +89,15 @@ RESPONSE_SCHEMA = {
 }
 
 
-# --------------------------------------------------------------------------- ollama
+# --------------------------------------------------------------------------- model
 
-def _ollama(cfg: dict, path: str, body: dict | None = None, timeout: int = 30) -> dict:
-    url = cfg.get("ollama_url", "http://127.0.0.1:11434").rstrip("/") + path
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except urllib.error.URLError as e:
-        raise ScanError(f"Ollama is not reachable at {url} ({e}). Start Ollama and retry.") from e
+def pick_model(cfg: dict):
+    """The repair model client: local Ollama, an OpenAI-compatible API or Anthropic (llm.py)."""
+    return llm.from_config(cfg)
 
 
-def pick_model(cfg: dict) -> str:
-    installed = {m["name"] for m in _ollama(cfg, "/api/tags").get("models", [])}
-    prefs = cfg.get("fix_models") or []
-    for m in prefs:
-        if m in installed or f"{m}:latest" in installed:
-            return m
-    raise ScanError(f"none of fix_models {prefs} is pulled in Ollama "
-                    f"(installed: {sorted(installed)}). Run: ollama pull {prefs[0] if prefs else 'qwen3-coder:30b'}")
-
-
-def ask_model(cfg: dict, model: str, prompt: str) -> dict:
-    body = {
-        "model": model,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT},
-                     {"role": "user", "content": prompt}],
-        "format": RESPONSE_SCHEMA,
-        "stream": False,
-        "think": False,
-        "keep_alive": "30m",
-        "options": {"temperature": 0.1, "num_ctx": int(cfg.get("fix_num_ctx", 32768))},
-    }
-    r = _ollama(cfg, "/api/chat", body, timeout=int(cfg.get("fix_model_timeout_sec", 900)))
-    text = (r.get("message") or {}).get("content", "")
-    text = re.sub(r"(?s)^.*?</think>", "", text).strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        m = re.search(r"(?s)\{.*\}", text)
-        if m:
-            return json.loads(m.group(0))
-        raise ScanError(f"model returned non-JSON: {text[:300]!r}")
+def ask_model(cfg: dict, model, prompt: str) -> dict:
+    return model.ask(SYSTEM_PROMPT, prompt, RESPONSE_SCHEMA)
 
 
 # --------------------------------------------------------------------------- context
@@ -233,13 +200,16 @@ def image_history(image: str) -> str:
 
 
 def build_prompt(image: str, osi: dict, files: dict[str, str], groups: list[dict],
-                 history: str, feedback: str, remove_pip: bool = True) -> str:
+                 history: str, feedback: str, remove_pip: bool = True, root_cause: str = "") -> str:
     parts = [f"Image: {image}",
              f"OS: {osi.get('family', '?')} {osi.get('version', '?')}"
              + ("  ** END OF LIFE: no security updates, move to a supported release **"
                 if osi.get("eol") else "")]
     if groups:
         parts += ["", "Blocking findings, grouped by package (fix ALL of these):", format_groups(groups)]
+    if root_cause:
+        parts += ["", "Root-cause analysis (deterministic, from the scanner and image history):",
+                  root_cause]
     if any(g.get("pip_bundled") for g in groups):
         parts += ["", "Findings marked BUNDLED INSIDE pip are pip's own vendored code. Upgrading "
                   "setuptools or pip does not remove them."]
@@ -335,7 +305,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         raise ScanError(f"Dockerfile not found: {dockerfile}")
     max_attempts = max_attempts or int(cfg.get("fix_max_attempts", 3))
 
-    log(f"[1/4] scanning {image}")
+    log(f"[1/5] scanning {image} (Trivy vulnerability databases; no AI)")
     base = vulnscan.scan(image, cfg, use_cache=False, sbom=False)
     if base["passed"]:
         log("Nothing to fix: the image already passes the policy.")
@@ -345,8 +315,20 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     log(f"      {len(original_blocking)} blocking finding(s)"
         + (", OS is end-of-life" if base.get("eol_block") else ""))
 
+    log("[2/5] root-cause analysis (deterministic; no AI)")
+    vendored = pip_vendored(image)
+    analysis = rootcause.analyze(base, cfg, dockerfile, context, vendored)
+    report_text = rootcause.format_report(analysis, details=int(cfg.get("fix_report_details", 10)))
+    rc_path = rootcause.save(analysis, cfg, report_text)
+    log(report_text)
+    log(f"      root-cause report saved: {rc_path}")
+    if cfg.get("_report_only"):
+        return {"status": "report_only", "image": image, "rootcause_report": str(rc_path)}
+
     model = pick_model(cfg)
-    log(f"[2/4] repair model: {model}")
+    log(f"[3/5] repair model: {model.describe() if hasattr(model, 'describe') else model}")
+    if getattr(model, "cloud", False):
+        log("      note: the Dockerfile, dependency manifests and findings are sent to this provider")
 
     gate = bool(cfg.get("fix_smoke", True))
     smoke_note = ""
@@ -376,7 +358,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     log(f"      originals backed up to {backup}")
 
     history = image_history(image)
-    vendored = pip_vendored(image)
+    root_cause = rootcause.prompt_summary(analysis)
     remove_pip = bool(cfg.get("fix_remove_pip_at_runtime", True))
     candidate = f"vulnscan-fix/{vulnscan._slug(image).lower()}:candidate"
     build_timeout = int(cfg.get("fix_build_timeout_sec", 1800))
@@ -384,13 +366,13 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     feedback, attempts, best, idle = "", [], None, 0
 
     for n in range(1, max_attempts + 1):
-        log(f"[3/4] attempt {n}/{max_attempts}: asking the model "
+        log(f"[4/5] attempt {n}/{max_attempts}: asking the model "
             f"({len(current_blocking)} blocking finding(s) left)")
         snapshot = {rel: p.read_text(encoding="utf-8") for rel, p in allowed.items()}
         files = {rel: snapshot[rel] for rel in allowed}
         prompt = build_prompt(image, {**osi, "eol": current_eol}, files,
                               group_findings(current_blocking, vendored), history, feedback,
-                              remove_pip)
+                              remove_pip, root_cause if n == 1 or not best else "")
         rec = {"attempt": n}
         try:
             proposal = ask_model(cfg, model, prompt)
@@ -442,7 +424,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
                 log("      runtime check failed; edit reverted")
                 continue
 
-        log("[4/4] rescanning the candidate")
+        log("[5/5] rescanning the candidate (Trivy; no AI)")
         res = vulnscan.scan(candidate, cfg, use_cache=False, sbom=False)
         # judge the candidate as the original image (ignore-list globs, etc.)
         data = json.loads(Path(res["report"]).read_text(encoding="utf-8"))
@@ -484,7 +466,8 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     diff = diff_text(backup, allowed)
     summary = {
         "status": "fixed" if success else ("partial" if best else "failed"),
-        "image": image, "model": model, "backup": str(backup),
+        "image": image, "model": str(model), "backup": str(backup),
+        "rootcause_report": str(rc_path),
         "original_blocking": len(orig_keys), "attempts": attempts, "diff": diff,
         "runtime_check": "on" if gate else ("off: " + smoke_note if smoke_note else "off"),
         "remaining": [{k: f[k] for k in ("id", "severity", "package", "installed", "fixed",
@@ -501,8 +484,11 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
 def cmd_fix(a, cfg) -> int:
     dockerfile = Path(a.dockerfile)
     context = Path(a.context) if a.context else dockerfile.resolve().parent
-    if a.model:
-        cfg["fix_models"] = [a.model]
+    vulnscan.apply_model_args(a, cfg)
+    if a.report_only:
+        cfg["_report_only"] = True
+    if a.details is not None:
+        cfg["fix_report_details"] = a.details
     if a.smoke_cmd:
         cfg["fix_smoke_cmd"] = a.smoke_cmd
     if a.no_smoke:
@@ -510,6 +496,8 @@ def cmd_fix(a, cfg) -> int:
     s = repair(a.image, dockerfile, context, cfg, max_attempts=a.attempts, retag=not a.no_retag)
     if s["status"] == "nothing_to_fix":
         return 0
+    if s["status"] == "report_only":
+        return 1
     print()
     print({"fixed": "[FIXED] all blocking findings verified gone",
            "partial": "[PARTIAL] some findings fixed; the image still fails the policy",

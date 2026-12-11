@@ -149,7 +149,14 @@ def handle(payload: dict) -> int:
                             "build/tag as one command, then `docker push` as a separate command.")
                 errors.append(msg)
                 continue
-            reports.append(vulnscan.format_result(r))
+            text = vulnscan.format_result(r)
+            if not r["passed"] and r["blocking"]:
+                try:  # deterministic root causes; never let this break the gate
+                    import rootcause
+                    text += "\n" + rootcause.format_brief(rootcause.analyze(r, cfg))
+                except Exception:
+                    pass
+            reports.append(text)
             if not r["passed"]:
                 blocked.append(img)
 
@@ -164,7 +171,8 @@ def handle(payload: dict) -> int:
                          "which the user should approve. To repair automatically with the local model "
                          "(rebuilds, rescans and verifies): python "
                          f"\"{Path(__file__).resolve().parent.as_posix()}/vulnscan.py\" fix IMAGE "
-                         "-f PATH/TO/Dockerfile")
+                         "-f PATH/TO/Dockerfile (add --report-only for the full root-cause report without a model, "
+                         "or --provider openai|anthropic --model M to use a cloud model)")
         if errors:
             parts.append("vulnscan could not scan, so the push was blocked (fail closed): "
                          + " | ".join(errors))
