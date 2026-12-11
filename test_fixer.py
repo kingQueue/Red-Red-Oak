@@ -24,6 +24,26 @@ class Helpers(unittest.TestCase):
         self.assertEqual(g[0]["severity"], "CRITICAL")
         self.assertEqual(g[0]["fixed_in"], ["3.1", "3.2"])
 
+    def test_pip_bundled_detection_and_prompt(self):
+        st = {**F("CVE-2025-47273", "setuptools", fixed="78.1.1"), "installed": "70.3.0",
+              "pkg_class": "language", "pkg_type": "python-pkg", "target": "Python"}
+        app = {**st, "id": "CVE-9", "package": "urllib3", "installed": "1.26.5"}
+        vend = {"setuptools": "70.3.0", "urllib3": "1.26.20"}  # urllib3 version differs
+        self.assertTrue(fixer.is_pip_bundled(st, vend))
+        self.assertFalse(fixer.is_pip_bundled(app, vend))
+        self.assertFalse(fixer.is_pip_bundled({**st, "path": "x/METADATA"}, vend))
+        groups = fixer.group_findings([st, app], vend)
+        bundled = [g for g in groups if g["pip_bundled"]]
+        self.assertEqual([g["package"] for g in bundled], ["setuptools"])
+        self.assertIn("BUNDLED INSIDE pip", fixer.format_groups(groups))
+        on = fixer.build_prompt("i", {}, {}, groups, "", "", remove_pip=True)
+        off = fixer.build_prompt("i", {}, {}, groups, "", "", remove_pip=False)
+        self.assertIn("pip uninstall -y pip", on)
+        self.assertNotIn("pip uninstall -y pip", off)
+        self.assertIn("ignore-list", off)
+        plain = fixer.build_prompt("i", {}, {}, fixer.group_findings([app], {}), "", "")
+        self.assertNotIn("BUNDLED", plain)
+
     def test_manifests_and_edit_guard(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
@@ -52,7 +72,7 @@ class Helpers(unittest.TestCase):
 class Loop(unittest.TestCase):
     """Drive repair() with a scripted model, build and scanner."""
 
-    def run_repair(self, model_replies, build_ok, candidate_findings, attempts=3):
+    def run_repair(self, model_replies, build_ok, candidate_findings, attempts=3, smokes=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         d = Path(tmp.name)
@@ -75,13 +95,22 @@ class Loop(unittest.TestCase):
         replies = iter(model_replies)
         builds = iter(build_ok)
         tagged = []
+        smoke_iter = iter(smokes or [])
+        smoke_calls = []
+
+        def fake_smoke(image, cfg_):
+            smoke_calls.append(image)
+            return next(smoke_iter, (True, ""))
         with mock.patch.object(vulnscan, "scan", side_effect=fake_scan), \
              mock.patch.object(fixer, "pick_model", return_value="fake-coder"), \
              mock.patch.object(fixer, "ask_model", side_effect=lambda *a: next(replies)), \
              mock.patch.object(fixer, "docker_build", side_effect=lambda *a: (next(builds), "boom")), \
              mock.patch.object(fixer, "image_history", return_value="FROM debian"), \
+             mock.patch.object(fixer, "pip_vendored", return_value={}), \
+             mock.patch.object(fixer, "smoke", side_effect=fake_smoke), \
              mock.patch.object(vulnscan, "_run", side_effect=lambda cmd, *a: tagged.append(cmd)):
             s = fixer.repair("app:1", d / "Dockerfile", d, cfg, max_attempts=attempts, log=lambda *a: None)
+        self.smoke_calls = smoke_calls
         return s, d, tagged
 
     def edit(self, text):
@@ -114,6 +143,24 @@ class Loop(unittest.TestCase):
                                   [[F("CVE-1", "openssl"), F("CVE-2", "zlib")]], attempts=1)
         self.assertEqual(s["status"], "failed")
         self.assertEqual((d / "Dockerfile").read_text(), "FROM debian:12.0\n")
+
+    def test_broken_app_is_reverted_then_fixed(self):
+        s, d, tagged = self.run_repair(
+            [self.edit("FROM debian:12.9\nRUN break-app\n"), self.edit("FROM debian:12.9\n")],
+            [True, True], [[]], smokes=[(True, ""), (False, "ImportError: soft_unicode"), (True, "")])
+        self.assertEqual(s["status"], "fixed")
+        self.assertEqual(s["attempts"][0]["error"], "runtime check failed")
+        self.assertIn("soft_unicode", s["attempts"][0]["smoke_log_tail"])
+        self.assertEqual((d / "Dockerfile").read_text(), "FROM debian:12.9\n")
+        self.assertEqual(s["runtime_check"], "on")
+        self.assertEqual(self.smoke_calls[0], "app:1")  # baseline checked first
+
+    def test_runtime_check_off_when_original_is_broken(self):
+        s, d, _ = self.run_repair([self.edit("FROM debian:12.9\n")], [True], [[]],
+                                  smokes=[(False, "crash")])
+        self.assertEqual(s["status"], "fixed")
+        self.assertTrue(s["runtime_check"].startswith("off"))
+        self.assertEqual(len(self.smoke_calls), 1)  # candidates not judged
 
     def test_stops_after_two_idle_replies(self):
         same = {"analysis": "nothing to do", "files": []}

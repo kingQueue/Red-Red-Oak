@@ -60,10 +60,6 @@ Strategy, in order of preference:
    package that constrains it (e.g. urllib3>=2 needs requests>=2.30; a newer Werkzeug needs a
    matching Flask). pip refuses conflicting pins and the build fails.
    Keep the file's pinning style: an exact pin (==) stays an exact pin, at the new version.
-5. A finding with type python-pkg, target "Python" and no path may come from an SBOM shipped
-   inside a tool (pip vendors setuptools/pkg_resources and lists it in
-   pip/_vendor/bom.cdx.json). Upgrading setuptools does not change it. Say so in the analysis
-   and return no files for it rather than repeating an edit that cannot help.
    Tools shipped by the base image (pip, setuptools, wheel, npm): upgrade them in a RUN step,
    e.g. `RUN pip install --no-cache-dir --upgrade pip setuptools wheel`.
 4. Multi-stage builds: only the final stage ships; fix that stage (and its base).
@@ -152,19 +148,57 @@ def find_manifests(context: Path) -> list[Path]:
     return out
 
 
+PIP_VENDOR_PROBE = r"""
+import json, os, re, pip
+d = os.path.join(os.path.dirname(pip.__file__), "_vendor")
+out = {}
+try:
+    for c in json.load(open(os.path.join(d, "bom.cdx.json"))).get("components", []):
+        out[c.get("name", "").lower()] = c.get("version", "")
+except Exception:
+    pass
+try:
+    for line in open(os.path.join(d, "vendor.txt")):
+        m = re.match(r"\s*([A-Za-z0-9_.-]+)==([^\s;#]+)", line)
+        if m:
+            out.setdefault(m.group(1).lower(), m.group(2))
+except Exception:
+    pass
+print(json.dumps(out))
+"""
+
+
+def pip_vendored(image: str) -> dict[str, str]:
+    """{package: version} that pip vendors inside the image (empty if no pip/python)."""
+    try:
+        r = vulnscan._run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "python",
+                           image, "-c", PIP_VENDOR_PROBE], 120, "pip vendor probe")
+        return json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {}
+    except (ScanError, json.JSONDecodeError, IndexError):
+        return {}
+
+
+def is_pip_bundled(f: dict, vendored: dict[str, str]) -> bool:
+    return (f["pkg_class"] == "language" and f["pkg_type"] == "python-pkg"
+            and not f.get("path") and vendored.get(f["package"].lower()) == f["installed"])
+
+
 def _max_fixed(fixed: str) -> str:
     return fixed.split(",")[-1].strip() if fixed else ""
 
 
-def group_findings(findings: list[dict]) -> list[dict]:
+def group_findings(findings: list[dict], vendored: dict[str, str] | None = None) -> list[dict]:
     groups: dict[tuple, dict] = {}
     for f in findings:
+        bundled = is_pip_bundled(f, vendored or {})
         key = (f["package"], f["installed"], f["pkg_class"], f["pkg_type"], f.get("path", ""))
         g = groups.setdefault(key, {
             "package": f["package"], "installed": f["installed"], "class": f["pkg_class"],
             "type": f["pkg_type"], "where": f.get("path") or f.get("target", ""),
             "severity": f["severity"], "cvss": f["cvss"], "fixed_in": set(), "ids": [],
-            "count": 0})
+            "count": 0, "pip_bundled": bundled})
+        if bundled:
+            g["where"] = "BUNDLED INSIDE pip (pip/_vendor), not an app dependency"
         g["count"] += 1
         if RANK[f["severity"]] > RANK[g["severity"]]:
             g["severity"] = f["severity"]
@@ -199,13 +233,23 @@ def image_history(image: str) -> str:
 
 
 def build_prompt(image: str, osi: dict, files: dict[str, str], groups: list[dict],
-                 history: str, feedback: str) -> str:
+                 history: str, feedback: str, remove_pip: bool = True) -> str:
     parts = [f"Image: {image}",
              f"OS: {osi.get('family', '?')} {osi.get('version', '?')}"
              + ("  ** END OF LIFE: no security updates, move to a supported release **"
                 if osi.get("eol") else "")]
     if groups:
         parts += ["", "Blocking findings, grouped by package (fix ALL of these):", format_groups(groups)]
+    if any(g.get("pip_bundled") for g in groups):
+        parts += ["", "Findings marked BUNDLED INSIDE pip are pip's own vendored code. Upgrading "
+                  "setuptools or pip does not remove them."]
+        if remove_pip:
+            parts.append("Policy: the application does not need pip at runtime. In the FINAL stage, "
+                         "after every pip install step, add `RUN python -m pip uninstall -y pip` "
+                         "(keep it the last pip-related step; it removes pip and its vendored code).")
+        else:
+            parts.append("Policy: pip stays in the image. Do not try to fix these; they need an "
+                         "ignore-list entry from the user.")
     parts += ["", "Image layer history (oldest first, includes the base image's layers):", history]
     for path, content in files.items():
         parts += ["", f"=== FILE: {path} ===", content]
@@ -234,6 +278,32 @@ def apply_edits(proposal: dict, allowed: dict[str, Path]) -> list[str]:
             target.write_text(content, encoding="utf-8", newline="\n")
             changed.append(path)
     return changed
+
+
+def smoke(image: str, cfg: dict) -> tuple[bool, str]:
+    """Does the image still run? With fix_smoke_cmd: that command must exit 0 inside the image.
+    Otherwise the image's own CMD must still be running (or have exited 0) after
+    fix_smoke_seconds. No network, so nothing leaves the machine."""
+    cmd = cfg.get("fix_smoke_cmd") or ""
+    if cmd:
+        r = vulnscan._run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh",
+                           image, "-c", cmd], 300, "smoke command")
+        return r.returncode == 0, (r.stdout + r.stderr)[-1500:]
+    r = vulnscan._run(["docker", "run", "-d", "--network", "none", image], 60, "smoke run")
+    if r.returncode != 0:
+        return False, r.stderr[-1500:]
+    cid = r.stdout.strip()
+    try:
+        import time
+        time.sleep(float(cfg.get("fix_smoke_seconds", 8)))
+        st = vulnscan._run(["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", cid],
+                           30, "smoke inspect").stdout.split()
+        logs = vulnscan._run(["docker", "logs", "--tail", "40", cid], 30, "smoke logs")
+        out = (logs.stdout + logs.stderr)[-1500:]
+        ok = bool(st) and (st[0] == "true" or (len(st) > 1 and st[1] == "0"))
+        return ok, out
+    finally:
+        vulnscan._run(["docker", "rm", "-f", cid], 60, "smoke cleanup")
 
 
 def docker_build(dockerfile: Path, context: Path, tag: str, timeout: int) -> tuple[bool, str]:
@@ -278,6 +348,18 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     model = pick_model(cfg)
     log(f"[2/4] repair model: {model}")
 
+    gate = bool(cfg.get("fix_smoke", True))
+    smoke_note = ""
+    if gate:
+        baseline_ok, baseline_out = smoke(image, cfg)
+        if not baseline_ok:
+            gate = False
+            smoke_note = ("the original image fails the runtime check too, so it could not "
+                          "judge the repair: " + baseline_out[-400:])
+            log("      WARNING: " + smoke_note)
+        else:
+            log("      runtime check: the original image runs; every candidate must too")
+
     allowed: dict[str, Path] = {}
     for p in [dockerfile, *find_manifests(context)]:
         try:
@@ -294,6 +376,8 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     log(f"      originals backed up to {backup}")
 
     history = image_history(image)
+    vendored = pip_vendored(image)
+    remove_pip = bool(cfg.get("fix_remove_pip_at_runtime", True))
     candidate = f"vulnscan-fix/{vulnscan._slug(image).lower()}:candidate"
     build_timeout = int(cfg.get("fix_build_timeout_sec", 1800))
     current_blocking, current_eol, osi = original_blocking, base.get("eol_block"), base.get("os") or {}
@@ -305,7 +389,8 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         snapshot = {rel: p.read_text(encoding="utf-8") for rel, p in allowed.items()}
         files = {rel: snapshot[rel] for rel in allowed}
         prompt = build_prompt(image, {**osi, "eol": current_eol}, files,
-                              group_findings(current_blocking), history, feedback)
+                              group_findings(current_blocking, vendored), history, feedback,
+                              remove_pip)
         rec = {"attempt": n}
         try:
             proposal = ask_model(cfg, model, prompt)
@@ -343,6 +428,20 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
             log("      build failed; edit reverted")
             continue
 
+        if gate:
+            ok, smoke_out = smoke(candidate, cfg)
+            if not ok:
+                for rel, text in snapshot.items():
+                    allowed[rel].write_text(text, encoding="utf-8", newline="\n")
+                rec["error"] = "runtime check failed"
+                rec["smoke_log_tail"] = smoke_out
+                attempts.append(rec)
+                feedback = ("Your edit was reverted: the image built, but the application no longer "
+                            "starts. Keep dependency versions compatible with each other and with "
+                            "the app's code. Container output:\n" + smoke_out)
+                log("      runtime check failed; edit reverted")
+                continue
+
         log("[4/4] rescanning the candidate")
         res = vulnscan.scan(candidate, cfg, use_cache=False, sbom=False)
         # judge the candidate as the original image (ignore-list globs, etc.)
@@ -367,6 +466,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         if progress:
             best = rec
             current_blocking, current_eol, osi = new_blocking, new_eol, data.get("os") or osi
+            vendored = pip_vendored(candidate)  # the next prompt describes the candidate
             feedback = ("Your previous edit built and helped; it is kept. These findings remain. "
                         "Fix them too:")
         else:
@@ -386,6 +486,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         "status": "fixed" if success else ("partial" if best else "failed"),
         "image": image, "model": model, "backup": str(backup),
         "original_blocking": len(orig_keys), "attempts": attempts, "diff": diff,
+        "runtime_check": "on" if gate else ("off: " + smoke_note if smoke_note else "off"),
         "remaining": [{k: f[k] for k in ("id", "severity", "package", "installed", "fixed",
                                          "target", "path")} for f in remaining],
     }
@@ -402,6 +503,10 @@ def cmd_fix(a, cfg) -> int:
     context = Path(a.context) if a.context else dockerfile.resolve().parent
     if a.model:
         cfg["fix_models"] = [a.model]
+    if a.smoke_cmd:
+        cfg["fix_smoke_cmd"] = a.smoke_cmd
+    if a.no_smoke:
+        cfg["fix_smoke"] = False
     s = repair(a.image, dockerfile, context, cfg, max_attempts=a.attempts, retag=not a.no_retag)
     if s["status"] == "nothing_to_fix":
         return 0
@@ -409,6 +514,8 @@ def cmd_fix(a, cfg) -> int:
     print({"fixed": "[FIXED] all blocking findings verified gone",
            "partial": "[PARTIAL] some findings fixed; the image still fails the policy",
            "failed": "[FAILED] no attempt improved the image; files restored"}[s["status"]])
+    if s.get("runtime_check", "on") != "on":
+        print(f"Runtime check {s['runtime_check'][:300]}")
     if s.get("remaining"):
         print(f"\nStill blocking ({len(s['remaining'])}) -- fix by hand, rerun `fix`, or add a "
               "reasoned, expiring entry to the ignore list:")

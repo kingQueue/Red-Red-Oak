@@ -50,6 +50,10 @@ DEFAULTS: dict = {
     "fix_num_ctx": 32768,
     "fix_max_attempts": 4,
     "fix_build_timeout_sec": 1800,
+    "fix_remove_pip_at_runtime": True,
+    "fix_smoke": True,                   # rebuilt image must still run before it is accepted
+    "fix_smoke_seconds": 8,
+    "fix_smoke_cmd": "",   # pip-bundled CVEs: uninstall pip in the final stage
     "ignore": [],                        # [{"id": "CVE-..", "reason": "..", "expires": "YYYY-MM-DD", "image": "glob"}]
 }
 
@@ -481,6 +485,9 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--context", help="build context (default: the Dockerfile's folder)")
     f.add_argument("--model", help="Ollama model (default: first installed of fix_models)")
     f.add_argument("--attempts", type=int, help="max repair attempts (default: fix_max_attempts)")
+    f.add_argument("--smoke-cmd", help="command that must exit 0 inside the rebuilt image "
+                   "(default: the image's own CMD must keep running)")
+    f.add_argument("--no-smoke", action="store_true", help="skip the runtime check")
     f.add_argument("--no-retag", action="store_true",
                    help="leave the verified image as the candidate tag only")
     f.set_defaults(fn=lambda a, cfg: __import__("fixer").cmd_fix(a, cfg))

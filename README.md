@@ -52,8 +52,9 @@ A local Ollama model repairs the image, and the scanner proves the repair worked
    (requirements.txt, package.json, go.mod, pom.xml, …), the OS and its end-of-life status,
    the image's layer history, and the findings grouped by package with their fixed versions.
 3. Apply its edits. It may only change the files it was given, inside the build context.
-4. `docker build --pull` to a candidate tag, rescan it, and compare against the original:
-   which CVEs are gone, which are still there, and which are new.
+4. `docker build --pull` to a candidate tag and check that it still runs (see Runtime check),
+   then rescan it and compare against the original: which CVEs are gone, which are still
+   there, and which are new.
 5. If the candidate passes, retag it as the original image and keep the edits. If it made
    progress, keep the edits and loop with what's left. If the build failed or nothing got
    better, undo that attempt and give the model the error as feedback.
@@ -66,6 +67,21 @@ Exit code 0 means every blocking finding is verified gone.
 used. The default is `qwen3-coder:30b`: code-specialized, 256K context, non-thinking (fast),
 and 18 GB, so it fits alongside Docker. Its context is capped at `fix_num_ctx` (32K), which is
 plenty for a Dockerfile, manifests and a grouped CVE table.
+
+**Runtime check:** a fix that removes CVEs but breaks the app is rejected. First the original
+image is started (no network). If it runs, every candidate must also run: its own CMD has to
+be alive, or have exited 0, after `fix_smoke_seconds`. Give a better test with
+`--smoke-cmd "python -c 'import app'"` or `fix_smoke_cmd` in the config, which must exit 0
+inside the image. A candidate that fails is undone and its container output goes back to the
+model. If the original image doesn't run either, the check can't judge, so it's turned off
+for that repair and the summary says so. `--no-smoke` skips it.
+
+**CVEs bundled inside pip:** newer pip versions vendor packages such as setuptools and list them
+in `pip/_vendor/bom.cdx.json`, which Trivy reports. Upgrading setuptools can't remove those.
+The fixer reads that list from the image and marks those findings. With
+`fix_remove_pip_at_runtime: true` (the default) it uninstalls pip as the last pip step of the
+final stage (`RUN python -m pip uninstall -y pip`). Set it to `false` if your app runs pip at
+runtime. Those findings then go on the ignore list instead.
 
 Review the diff before committing: the model edits your Dockerfile and dependency pins, and
 the build runs the steps it wrote.
