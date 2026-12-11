@@ -8,7 +8,7 @@ TEMPLATE = jinja2.Template("<h1>Hello {{ name }}</h1>")
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        body = TEMPLATE.render(name="vulnscan demo").encode()
+        body = TEMPLATE.render(name="redredoak demo").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()

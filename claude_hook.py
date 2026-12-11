@@ -2,7 +2,7 @@
 """Claude Code PreToolUse hook: scan an image before Claude pushes it.
 
 Wired to the Bash and PowerShell tools. When a command contains `docker push IMAGE`
-(or `docker image push`), the image is scanned with vulnscan.py first:
+(or `docker image push`), the image is scanned with redredoak.py first:
   * passes  -> the push goes ahead, with a one-line summary shown
   * blocked -> the push is denied and Claude is told which CVEs to fix
   * error   -> the push is denied (fail closed: GCP scanning is off, so nothing else checks)
@@ -116,9 +116,9 @@ def handle(payload: dict) -> int:
     if not pushes and not problems:
         return 0
 
-    import vulnscan  # imported lazily so non-push commands stay fast
+    import redredoak  # imported lazily so non-push commands stay fast
 
-    cfg = vulnscan.load_config()
+    cfg = redredoak.load_config()
     if not cfg.get("enabled", True):
         return 0
 
@@ -128,20 +128,20 @@ def handle(payload: dict) -> int:
                           "scanned before it reaches the registry",
             "compose": "`compose push` pushes several images without a local scan",
         }
-        _deny("vulnscan: push blocked because "
+        _deny("redredoak: push blocked because "
               + "; ".join(why[p] for p in dict.fromkeys(problems))
               + ". Build locally (`docker build -t IMAGE .` or `buildx build --load`), "
               "then run `docker push IMAGE` for each image; each push is scanned first.",
-              "vulnscan: blocked a push that skips the local scan")
+              "redredoak: blocked a push that skips the local scan")
         return 0
 
     reports, blocked, errors = [], [], []
     for image, all_tags in pushes:
-        images = (vulnscan.local_tags(image) or [image]) if all_tags else [image]
+        images = (redredoak.local_tags(image) or [image]) if all_tags else [image]
         for img in images:
             try:
-                r = vulnscan.scan(img, cfg)
-            except vulnscan.ScanError as e:
+                r = redredoak.scan(img, cfg)
+            except redredoak.ScanError as e:
                 msg = f"{img}: {e}"
                 if "not in the local Docker engine" in str(e) and len(_split_commands(command)) > 1:
                     msg += (" -- This hook runs before the whole command, so an image built or "
@@ -149,7 +149,7 @@ def handle(payload: dict) -> int:
                             "build/tag as one command, then `docker push` as a separate command.")
                 errors.append(msg)
                 continue
-            text = vulnscan.format_result(r)
+            text = redredoak.format_result(r)
             if not r["passed"] and r["blocking"]:
                 try:  # deterministic root causes; never let this break the gate
                     import rootcause
@@ -163,27 +163,27 @@ def handle(payload: dict) -> int:
     if errors or blocked:
         parts = []
         if blocked:
-            parts.append("vulnscan blocked the push: " + ", ".join(blocked)
+            parts.append("redredoak blocked the push: " + ", ".join(blocked)
                          + " violate the policy (vulnerable packages and/or an end-of-life OS). Fix them in the Dockerfile (update the base "
                          "image or bump the listed packages to the 'FIXED IN' version), rebuild, "
                          "and push again. A finding that truly can't be fixed yet goes in the "
-                         "'ignore' list of vulnscan.config.json with a reason and expiry date, "
+                         "'ignore' list of redredoak.config.json with a reason and expiry date, "
                          "which the user should approve. To repair automatically with the local model "
                          "(rebuilds, rescans and verifies): python "
-                         f"\"{Path(__file__).resolve().parent.as_posix()}/vulnscan.py\" fix IMAGE "
+                         f"\"{Path(__file__).resolve().parent.as_posix()}/redredoak.py\" fix IMAGE "
                          "-f PATH/TO/Dockerfile (add --report-only for the full root-cause report without a model, "
                          "or --provider openai|anthropic --model M to use a cloud model)")
         if errors:
-            parts.append("vulnscan could not scan, so the push was blocked (fail closed): "
+            parts.append("redredoak could not scan, so the push was blocked (fail closed): "
                          + " | ".join(errors))
         reason = "\n\n".join(parts + reports)
-        short = "vulnscan: push blocked (" + (f"{len(blocked)} image(s) failed policy" if blocked
+        short = "redredoak: push blocked (" + (f"{len(blocked)} image(s) failed policy" if blocked
                                              else "scan error") + ")"
         _deny(reason, short)
         return 0
 
     print(json.dumps({
-        "systemMessage": "vulnscan: " + "; ".join(
+        "systemMessage": "redredoak: " + "; ".join(
             f"{img} passed" for img, _ in pushes) + " (local scan before push)",
         "hookSpecificOutput": {"hookEventName": "PreToolUse",
                                "additionalContext": "\n\n".join(reports)},
@@ -202,8 +202,8 @@ def main() -> int:
         command = (payload.get("tool_input") or {}).get("command") or ""
         pushes, problems = find_pushes(command) if "docker" in command.lower() else ([], [])
         if pushes or problems:
-            _deny(f"vulnscan hook crashed ({type(e).__name__}: {e}); push blocked.",
-                  "vulnscan: hook error, push blocked")
+            _deny(f"redredoak hook crashed ({type(e).__name__}: {e}); push blocked.",
+                  "redredoak: hook error, push blocked")
         return 0
 
 

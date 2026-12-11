@@ -19,8 +19,8 @@ import json
 import re
 from pathlib import Path
 
-import vulnscan
-from vulnscan import RANK
+import redredoak
+from redredoak import RANK
 
 CVSS_METRICS = {
     "AV": ("attack vector", {"N": "network", "A": "adjacent", "L": "local", "P": "physical"}),
@@ -137,7 +137,7 @@ def base_boundary(history: list[dict], base_ref: str) -> tuple[int, str]:
     if not layers:
         return 0, "unknown"
     if base_ref and base_ref.lower() != "scratch":
-        r = vulnscan._run(["docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", base_ref],
+        r = redredoak._run(["docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", base_ref],
                           60, "docker image inspect")
         if r.returncode == 0:
             try:
@@ -501,7 +501,7 @@ def prompt_summary(a: dict, limit: int = 40) -> str:
 
 
 def save(a: dict, cfg: dict, text: str) -> Path:
-    d = vulnscan.reports_dir(cfg) / vulnscan._slug(a["image"] or "image")
+    d = redredoak.reports_dir(cfg) / redredoak._slug(a["image"] or "image")
     d.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     p = d / f"rootcause-{stamp}.json"

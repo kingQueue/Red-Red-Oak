@@ -1,4 +1,4 @@
-"""Auto-repair for vulnscan: a model (local Ollama by default, or a cloud API) proposes
+"""Auto-repair for redredoak: a model (local Ollama by default, or a cloud API) proposes
 Dockerfile / manifest edits,
 the image is rebuilt and rescanned, and the fix is kept only when the rescan proves the
 blocking vulnerabilities are gone.
@@ -13,7 +13,7 @@ report is printed and saved (rootcause.py, deterministic). Then the loop (up to 
   5. pass -> retag the candidate as the original image and stop;
      progress -> keep the edits and loop with what's left;
      build error / no progress -> undo this attempt and loop with the error as feedback
-Originals are backed up to <context>/.vulnscan-backup/<timestamp>/ before anything changes.
+Originals are backed up to <context>/.redredoak-backup/<timestamp>/ before anything changes.
 """
 from __future__ import annotations
 
@@ -26,8 +26,8 @@ from pathlib import Path
 
 import llm
 import rootcause
-import vulnscan
-from vulnscan import RANK, ScanError
+import redredoak
+from redredoak import RANK, ScanError
 
 MANIFEST_NAMES = {
     "requirements.txt", "requirements-prod.txt", "requirements.in", "constraints.txt",
@@ -36,7 +36,7 @@ MANIFEST_NAMES = {
     "Gemfile", "Cargo.toml", "composer.json", "Directory.Packages.props",
 }
 MANIFEST_GLOBS = ("requirements*.txt", "*.csproj")
-SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".vulnscan-backup",
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".redredoak-backup",
              "dist", "build", "target", "vendor"}
 MAX_FILE_BYTES = 40_000
 MAX_GROUPS = 80
@@ -138,7 +138,7 @@ print(json.dumps(out))
 def pip_vendored(image: str) -> dict[str, str]:
     """{package: version} that pip vendors inside the image (empty if no pip/python)."""
     try:
-        r = vulnscan._run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "python",
+        r = redredoak._run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "python",
                            image, "-c", PIP_VENDOR_PROBE], 120, "pip vendor probe")
         return json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {}
     except (ScanError, json.JSONDecodeError, IndexError):
@@ -193,7 +193,7 @@ def format_groups(groups: list[dict]) -> str:
 
 
 def image_history(image: str) -> str:
-    r = vulnscan._run(["docker", "history", "--no-trunc", "--format", "{{.CreatedBy}}", image],
+    r = redredoak._run(["docker", "history", "--no-trunc", "--format", "{{.CreatedBy}}", image],
                       60, "docker history")
     steps = [re.sub(r"\s+", " ", s)[:300] for s in r.stdout.splitlines() if s.strip()]
     return "\n".join(reversed(steps[:40]))
@@ -256,28 +256,28 @@ def smoke(image: str, cfg: dict) -> tuple[bool, str]:
     fix_smoke_seconds. No network, so nothing leaves the machine."""
     cmd = cfg.get("fix_smoke_cmd") or ""
     if cmd:
-        r = vulnscan._run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh",
+        r = redredoak._run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh",
                            image, "-c", cmd], 300, "smoke command")
         return r.returncode == 0, (r.stdout + r.stderr)[-1500:]
-    r = vulnscan._run(["docker", "run", "-d", "--network", "none", image], 60, "smoke run")
+    r = redredoak._run(["docker", "run", "-d", "--network", "none", image], 60, "smoke run")
     if r.returncode != 0:
         return False, r.stderr[-1500:]
     cid = r.stdout.strip()
     try:
         import time
         time.sleep(float(cfg.get("fix_smoke_seconds", 8)))
-        st = vulnscan._run(["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", cid],
+        st = redredoak._run(["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", cid],
                            30, "smoke inspect").stdout.split()
-        logs = vulnscan._run(["docker", "logs", "--tail", "40", cid], 30, "smoke logs")
+        logs = redredoak._run(["docker", "logs", "--tail", "40", cid], 30, "smoke logs")
         out = (logs.stdout + logs.stderr)[-1500:]
         ok = bool(st) and (st[0] == "true" or (len(st) > 1 and st[1] == "0"))
         return ok, out
     finally:
-        vulnscan._run(["docker", "rm", "-f", cid], 60, "smoke cleanup")
+        redredoak._run(["docker", "rm", "-f", cid], 60, "smoke cleanup")
 
 
 def docker_build(dockerfile: Path, context: Path, tag: str, timeout: int) -> tuple[bool, str]:
-    r = vulnscan._run(["docker", "build", "--pull", "-f", str(dockerfile), "-t", tag, str(context)],
+    r = redredoak._run(["docker", "build", "--pull", "-f", str(dockerfile), "-t", tag, str(context)],
                       timeout, "docker build")
     log = (r.stdout + "\n" + r.stderr).strip()
     return r.returncode == 0, log[-3000:]
@@ -306,7 +306,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     max_attempts = max_attempts or int(cfg.get("fix_max_attempts", 3))
 
     log(f"[1/5] scanning {image} (Trivy vulnerability databases; no AI)")
-    base = vulnscan.scan(image, cfg, use_cache=False, sbom=False)
+    base = redredoak.scan(image, cfg, use_cache=False, sbom=False)
     if base["passed"]:
         log("Nothing to fix: the image already passes the policy.")
         return {"status": "nothing_to_fix", "image": image}
@@ -351,7 +351,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         allowed.setdefault(rel, p)
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = context / ".vulnscan-backup" / stamp
+    backup = context / ".redredoak-backup" / stamp
     for rel, p in allowed.items():
         (backup / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, backup / rel)
@@ -360,7 +360,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     history = image_history(image)
     root_cause = rootcause.prompt_summary(analysis)
     remove_pip = bool(cfg.get("fix_remove_pip_at_runtime", True))
-    candidate = f"vulnscan-fix/{vulnscan._slug(image).lower()}:candidate"
+    candidate = f"redredoak-fix/{redredoak._slug(image).lower()}:candidate"
     build_timeout = int(cfg.get("fix_build_timeout_sec", 1800))
     current_blocking, current_eol, osi = original_blocking, base.get("eol_block"), base.get("os") or {}
     feedback, attempts, best, idle = "", [], None, 0
@@ -425,11 +425,11 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
                 continue
 
         log("[5/5] rescanning the candidate (Trivy; no AI)")
-        res = vulnscan.scan(candidate, cfg, use_cache=False, sbom=False)
+        res = redredoak.scan(candidate, cfg, use_cache=False, sbom=False)
         # judge the candidate as the original image (ignore-list globs, etc.)
         data = json.loads(Path(res["report"]).read_text(encoding="utf-8"))
         new_findings = data["findings"]
-        new_blocking, _ = vulnscan.apply_policy(new_findings, cfg, image)
+        new_blocking, _ = redredoak.apply_policy(new_findings, cfg, image)
         new_eol = bool((data.get("os") or {}).get("eol")) and cfg.get("block_eol_os", True)
         new_keys, new_block_keys = _keys(new_findings), _keys(new_blocking)
         fixed = orig_keys - new_keys
@@ -461,7 +461,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     success = bool(best) and best["blocking"] == 0 and not best["eol"]
     remaining = [] if success else (current_blocking if best else original_blocking)
     if success and retag:
-        vulnscan._run(["docker", "tag", candidate, image], 60, "docker tag")
+        redredoak._run(["docker", "tag", candidate, image], 60, "docker tag")
         log(f"Retagged the verified candidate as {image}.")
     diff = diff_text(backup, allowed)
     summary = {
@@ -473,7 +473,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         "remaining": [{k: f[k] for k in ("id", "severity", "package", "installed", "fixed",
                                          "target", "path")} for f in remaining],
     }
-    rdir = vulnscan.reports_dir(cfg) / vulnscan._slug(image)
+    rdir = redredoak.reports_dir(cfg) / redredoak._slug(image)
     rdir.mkdir(parents=True, exist_ok=True)
     rpath = rdir / f"fix-{stamp}.json"
     rpath.write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -484,7 +484,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
 def cmd_fix(a, cfg) -> int:
     dockerfile = Path(a.dockerfile)
     context = Path(a.context) if a.context else dockerfile.resolve().parent
-    vulnscan.apply_model_args(a, cfg)
+    redredoak.apply_model_args(a, cfg)
     if a.report_only:
         cfg["_report_only"] = True
     if a.details is not None:
@@ -507,7 +507,7 @@ def cmd_fix(a, cfg) -> int:
     if s.get("remaining"):
         print(f"\nStill blocking ({len(s['remaining'])}) -- fix by hand, rerun `fix`, or add a "
               "reasoned, expiring entry to the ignore list:")
-        print(vulnscan.format_findings([{**f, "cvss": None} for f in s["remaining"]]))
+        print(redredoak.format_findings([{**f, "cvss": None} for f in s["remaining"]]))
     if s["diff"]:
         print("\nChanges kept (review before committing):\n" + s["diff"])
     print(f"backup: {s['backup']}\nfix report: {s['fix_report']}")

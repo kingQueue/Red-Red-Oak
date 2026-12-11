@@ -18,7 +18,7 @@ per image scanned).
 | Language packages (Java, Go, Python, Node, Ruby, Rust, PHP, .NET) | yes (`pkg_types: os,library`) |
 | Severity, CVSS score, fix available | yes, in each finding and the summary |
 | SBOM | CycloneDX file next to every report |
-| Continuous analysis (re-check pushed images as new CVEs appear) | `python vulnscan.py rescan --days 30` (schedule it) |
+| Continuous analysis (re-check pushed images as new CVEs appear) | `python redredoak.py rescan --days 30` (schedule it) |
 | Block deployment on bad images (Binary Authorization) | policy gate: exit code 1, and the Claude Code hook denies the push |
 | Vulnerability details: CVSS vector, CWE, affected layer, fix version | `report` / `fix`: root-cause report per package and layer |
 
@@ -39,20 +39,20 @@ own metadata, so the same image gives the same result every time. A model is onl
 ## Usage
 
 ```powershell
-python vulnscan.py doctor                      # check Docker, engine, config
-python vulnscan.py scan myapp:dev              # scan + apply policy (exit 0 pass, 1 blocked, 2 error)
-python vulnscan.py scan myapp:dev -v           # also list every finding
-python vulnscan.py scan repo/app --all-tags    # every local tag
-python vulnscan.py scan myapp:dev --json       # machine-readable
-python vulnscan.py rescan --days 30            # re-scan recent images with today's CVE data
-python vulnscan.py db-update                   # pre-download the vulnerability DBs
-python vulnscan.py report myapp:dev -f Dockerfile   # root-cause report (no AI)
-python vulnscan.py model-check --provider anthropic # test a repair model/API key
+python redredoak.py doctor                      # check Docker, engine, config
+python redredoak.py scan myapp:dev              # scan + apply policy (exit 0 pass, 1 blocked, 2 error)
+python redredoak.py scan myapp:dev -v           # also list every finding
+python redredoak.py scan repo/app --all-tags    # every local tag
+python redredoak.py scan myapp:dev --json       # machine-readable
+python redredoak.py rescan --days 30            # re-scan recent images with today's CVE data
+python redredoak.py db-update                   # pre-download the vulnerability DBs
+python redredoak.py report myapp:dev -f Dockerfile   # root-cause report (no AI)
+python redredoak.py model-check --provider anthropic # test a repair model/API key
 .\scan-push.ps1 REGISTRY/app:1.2.3             # scan, then push only if it passes
 ```
 
 Global options go before the command: `--config PATH` (another config file) and
-`--no-banner` (also `VULNSCAN_NO_BANNER=1`). The banner goes to stderr, so piped and `--json`
+`--no-banner` (also `REDREDOAK_NO_BANNER=1`). The banner goes to stderr, so piped and `--json`
 output stays clean.
 
 Reports go to `reports/<image>/<timestamp>.json` (plus `.cdx.json` SBOM), and
@@ -62,7 +62,7 @@ A result is reused for the same image ID for `cache_hours`.
 ## Root-cause report (`report`)
 
 ```powershell
-python vulnscan.py report myapp:dev -f path\to\Dockerfile [--context DIR] [--all] [--details 10] [--json]
+python redredoak.py report myapp:dev -f path\to\Dockerfile [--context DIR] [--all] [--details 10] [--json]
 ```
 
 Like the vulnerability detail pages in GCP, but grouped by cause. For every blocking finding:
@@ -88,7 +88,7 @@ short version of it when it blocks a push.
 ## Auto-repair (`fix`)
 
 ```powershell
-python vulnscan.py fix myapp:dev -f path\to\Dockerfile [--context DIR] [--attempts N] [--report-only]
+python redredoak.py fix myapp:dev -f path\to\Dockerfile [--context DIR] [--attempts N] [--report-only]
 ```
 
 A model repairs the image, and the scanner proves the repair worked:
@@ -106,7 +106,7 @@ A model repairs the image, and the scanner proves the repair worked:
    progress, keep the edits and loop with what's left. If the build failed or nothing got
    better, undo that attempt and give the model the error as feedback.
 
-Originals are backed up to `<context>/.vulnscan-backup/<timestamp>/`, the kept changes are
+Originals are backed up to `<context>/.redredoak-backup/<timestamp>/`, the kept changes are
 printed as a diff, and a `fix-*.json` report is saved next to the scan reports.
 Exit code 0 means every blocking finding is verified gone.
 
@@ -116,14 +116,14 @@ config set the default.
 
 ```powershell
 # local Ollama (default): first installed of fix_models, or pick one
-python vulnscan.py fix myapp:dev -f Dockerfile --model qwen3-coder:30b
+python redredoak.py fix myapp:dev -f Dockerfile --model qwen3-coder:30b
 # Anthropic (key from $env:ANTHROPIC_API_KEY; default model claude-opus-5-5)
-python vulnscan.py fix myapp:dev -f Dockerfile --provider anthropic --model claude-sonnet-5-5
+python redredoak.py fix myapp:dev -f Dockerfile --provider anthropic --model claude-sonnet-5-5
 # OpenAI or any OpenAI-compatible API (OpenRouter, Groq, Together, Azure, Gemini's OpenAI endpoint...)
-python vulnscan.py fix myapp:dev -f Dockerfile --provider openai --model MODEL_ID
-python vulnscan.py fix myapp:dev -f Dockerfile --provider openai --base-url https://openrouter.ai/api/v1 --model MODEL_ID --api-key-env OPENROUTER_API_KEY
+python redredoak.py fix myapp:dev -f Dockerfile --provider openai --model MODEL_ID
+python redredoak.py fix myapp:dev -f Dockerfile --provider openai --base-url https://openrouter.ai/api/v1 --model MODEL_ID --api-key-env OPENROUTER_API_KEY
 # a local OpenAI-compatible server (LM Studio, vLLM, llama.cpp): no key needed
-python vulnscan.py fix myapp:dev -f Dockerfile --provider openai --base-url http://localhost:1234/v1 --model MODEL_ID
+python redredoak.py fix myapp:dev -f Dockerfile --provider openai --base-url http://localhost:1234/v1 --model MODEL_ID
 ```
 
 | Flag | Meaning |
@@ -164,7 +164,7 @@ runtime. Those findings then go on the ignore list instead.
 Review the diff before committing: the model edits your Dockerfile and dependency pins, and
 the build runs the steps it wrote.
 
-## Policy (`vulnscan.config.json`)
+## Policy (`redredoak.config.json`)
 
 - `fail_on` (default `HIGH`): block on this severity and above.
 - `fixable_only` (default `true`): only block when a fixed version exists, so an
@@ -209,7 +209,7 @@ gcloud services disable containerscanning.googleapis.com --project PROJECT_ID
 ## Tests
 
 ```powershell
-python test_vulnscan.py
+python test_redredoak.py
 python test_fixer.py
 python test_rootcause.py
 ```

@@ -13,7 +13,7 @@ import banner
 import fixer
 import llm
 import rootcause
-import vulnscan
+import redredoak
 
 
 def finding(id_, pkg, installed, fixed, layer, sev="HIGH", klass="os", ptype="debian", path=""):
@@ -99,11 +99,11 @@ class Analyze(unittest.TestCase):
         self.scan = {"image": "app:1", "image_id": "sha256:deadbeef", "blocking": self.blocking,
                      "os": {"family": "debian", "version": "12.1", "eol": False},
                      "policy": "block on HIGH+", "report": str(rp)}
-        self.cfg = {**vulnscan.DEFAULTS, "reports_dir": str(d / "reports")}
+        self.cfg = {**redredoak.DEFAULTS, "reports_dir": str(d / "reports")}
 
     def run_analyze(self):
         inspect = SimpleNamespace(returncode=0, stdout=json.dumps(["sha256:b1"]), stderr="")
-        with mock.patch.object(vulnscan, "_run", return_value=inspect):
+        with mock.patch.object(redredoak, "_run", return_value=inspect):
             return rootcause.analyze(self.scan, self.cfg, self.d / "Dockerfile", self.d,
                                      vendored={"setuptools": "70.3.0"})
 
@@ -149,11 +149,11 @@ class Analyze(unittest.TestCase):
 
 class Providers(unittest.TestCase):
     def cfg(self, **kw):
-        return {**vulnscan.DEFAULTS, **kw}
+        return {**redredoak.DEFAULTS, **kw}
 
     def test_anthropic_needs_key_and_defaults_model(self):
         with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(vulnscan.ScanError):
+            with self.assertRaises(redredoak.ScanError):
                 llm.from_config(self.cfg(fix_provider="anthropic"))
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test"}, clear=True):
             c = llm.from_config(self.cfg(fix_provider="anthropic"))
@@ -164,7 +164,7 @@ class Providers(unittest.TestCase):
 
     def test_openai_needs_model_custom_env_and_local_server_needs_no_key(self):
         with mock.patch.dict(os.environ, {"MY_KEY": "k"}, clear=True):
-            with self.assertRaises(vulnscan.ScanError):
+            with self.assertRaises(redredoak.ScanError):
                 llm.from_config(self.cfg(fix_provider="openai"))
             c = llm.from_config(self.cfg(fix_provider="openai", fix_model="gpt-x",
                                          fix_api_key_env="MY_KEY"))
@@ -184,7 +184,7 @@ class Providers(unittest.TestCase):
             self.assertEqual(llm.from_config(self.cfg()).model, "qwen3-coder:30b")
             self.assertEqual(llm.from_config(self.cfg(fix_model="qwen3-coder:30b")).model,
                              "qwen3-coder:30b")
-            with self.assertRaises(vulnscan.ScanError):
+            with self.assertRaises(redredoak.ScanError):
                 llm.from_config(self.cfg(fix_model="llama9"))
 
     def test_anthropic_tool_use_reply(self):
@@ -227,11 +227,11 @@ class Providers(unittest.TestCase):
 
 class Cli(unittest.TestCase):
     def test_model_flags_override_config(self):
-        a = vulnscan._model_parser().parse_args(
+        a = redredoak._model_parser().parse_args(
             ["--provider", "anthropic", "--model", "claude-sonnet-5-5", "--api-key-env", "K",
              "--max-tokens", "8000", "--temperature", "0"])
-        cfg = {**vulnscan.DEFAULTS, "fix_base_url": "http://old"}
-        vulnscan.apply_model_args(a, cfg)
+        cfg = {**redredoak.DEFAULTS, "fix_base_url": "http://old"}
+        redredoak.apply_model_args(a, cfg)
         self.assertEqual((cfg["fix_provider"], cfg["fix_model"], cfg["fix_api_key_env"],
                           cfg["fix_max_tokens"], cfg["fix_temperature"], cfg["fix_base_url"]),
                          ("anthropic", "claude-sonnet-5-5", "K", 8000, 0.0, ""))
@@ -240,8 +240,8 @@ class Cli(unittest.TestCase):
     def test_fix_and_model_check_accept_flags(self):
         seen = {}
         with mock.patch.object(fixer, "cmd_fix", side_effect=lambda a, c: seen.setdefault("a", a) and 0), \
-             mock.patch.object(vulnscan, "load_config", return_value=dict(vulnscan.DEFAULTS)):
-            vulnscan.main(["--no-banner", "fix", "img:1", "-f", "Dockerfile", "--provider", "openai",
+             mock.patch.object(redredoak, "load_config", return_value=dict(redredoak.DEFAULTS)):
+            redredoak.main(["--no-banner", "fix", "img:1", "-f", "Dockerfile", "--provider", "openai",
                            "--base-url", "http://localhost:1234/v1", "--model", "m",
                            "--api-key", "x", "--report-only"])
         a = seen["a"]
@@ -264,7 +264,7 @@ class RepairOrder(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             (d / "Dockerfile").write_text("FROM debian:12.0\n")
-            cfg = {**vulnscan.DEFAULTS, "reports_dir": str(d / "r")}
+            cfg = {**redredoak.DEFAULTS, "reports_dir": str(d / "r")}
             base = {"passed": False, "image": "app:1", "image_id": "x", "policy": "p",
                     "blocking": [finding("CVE-1", "openssl", "3.0.11", "3.0.13", "")],
                     "eol_block": False, "os": {"family": "debian", "version": "12.0"}}
@@ -272,11 +272,11 @@ class RepairOrder(unittest.TestCase):
 
             def model(_cfg):
                 events.append("model")
-                raise vulnscan.ScanError("stop here")
-            with mock.patch.object(vulnscan, "scan", return_value=base), \
+                raise redredoak.ScanError("stop here")
+            with mock.patch.object(redredoak, "scan", return_value=base), \
                  mock.patch.object(fixer, "pip_vendored", return_value={}), \
                  mock.patch.object(fixer, "pick_model", side_effect=model):
-                with self.assertRaises(vulnscan.ScanError):
+                with self.assertRaises(redredoak.ScanError):
                     fixer.repair("app:1", d / "Dockerfile", d, cfg,
                                  log=lambda m: events.append("report" if "ROOT CAUSE REPORT" in m else m))
                 self.assertLess(events.index("report"), events.index("model"))

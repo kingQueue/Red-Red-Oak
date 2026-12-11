@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 import fixer
-import vulnscan
+import redredoak
 
 F = lambda id_, pkg, sev="HIGH", fixed="2.0": {  # noqa: E731
     "id": id_, "package": pkg, "installed": "1.0", "fixed": fixed, "severity": sev,
@@ -61,11 +61,11 @@ class Helpers(unittest.TestCase):
             self.assertEqual(changed, ["requirements.txt"])
             self.assertEqual((d / "requirements.txt").read_text(), "requests==2.32.3\n")
 
-            with self.assertRaises(vulnscan.ScanError):  # not a given file
+            with self.assertRaises(redredoak.ScanError):  # not a given file
                 fixer.apply_edits({"files": [{"path": "app.py", "content": "x"}]}, allowed)
-            with self.assertRaises(vulnscan.ScanError):  # path escape
+            with self.assertRaises(redredoak.ScanError):  # path escape
                 fixer.apply_edits({"files": [{"path": "../evil", "content": "x"}]}, allowed)
-            with self.assertRaises(vulnscan.ScanError):  # Dockerfile without FROM
+            with self.assertRaises(redredoak.ScanError):  # Dockerfile without FROM
                 fixer.apply_edits({"files": [{"path": "Dockerfile", "content": "RUN x"}]}, allowed)
 
 
@@ -78,14 +78,14 @@ class Loop(unittest.TestCase):
         d = Path(tmp.name)
         (d / "Dockerfile").write_text("FROM debian:12.0\n")
         reports = d / "reports"
-        cfg = {**vulnscan.DEFAULTS, "reports_dir": str(reports)}
+        cfg = {**redredoak.DEFAULTS, "reports_dir": str(reports)}
 
         base = {"passed": False, "blocking": [F("CVE-1", "openssl"), F("CVE-2", "zlib")],
                 "eol_block": False, "os": {"family": "debian", "version": "12.0"}}
         scans = iter(candidate_findings)
 
         def fake_scan(image, cfg_, use_cache=True, sbom=None):
-            if not image.startswith("vulnscan-fix/"):
+            if not image.startswith("redredoak-fix/"):
                 return base
             findings = next(scans)
             rp = d / f"cand{len(list(d.glob('cand*')))}.json"
@@ -101,14 +101,14 @@ class Loop(unittest.TestCase):
         def fake_smoke(image, cfg_):
             smoke_calls.append(image)
             return next(smoke_iter, (True, ""))
-        with mock.patch.object(vulnscan, "scan", side_effect=fake_scan), \
+        with mock.patch.object(redredoak, "scan", side_effect=fake_scan), \
              mock.patch.object(fixer, "pick_model", return_value="fake-coder"), \
              mock.patch.object(fixer, "ask_model", side_effect=lambda *a: next(replies)), \
              mock.patch.object(fixer, "docker_build", side_effect=lambda *a: (next(builds), "boom")), \
              mock.patch.object(fixer, "image_history", return_value="FROM debian"), \
              mock.patch.object(fixer, "pip_vendored", return_value={}), \
              mock.patch.object(fixer, "smoke", side_effect=fake_smoke), \
-             mock.patch.object(vulnscan, "_run", side_effect=lambda cmd, *a: tagged.append(cmd)):
+             mock.patch.object(redredoak, "_run", side_effect=lambda cmd, *a: tagged.append(cmd)):
             s = fixer.repair("app:1", d / "Dockerfile", d, cfg, max_attempts=attempts, log=lambda *a: None)
         self.smoke_calls = smoke_calls
         return s, d, tagged
@@ -120,7 +120,7 @@ class Loop(unittest.TestCase):
         s, d, tagged = self.run_repair([self.edit("FROM debian:12.9\n")], [True], [[]])
         self.assertEqual(s["status"], "fixed")
         self.assertIn("FROM debian:12.9", (d / "Dockerfile").read_text())
-        self.assertIn(["docker", "tag", "vulnscan-fix/app_1:candidate", "app:1"], tagged)
+        self.assertIn(["docker", "tag", "redredoak-fix/app_1:candidate", "app:1"], tagged)
         self.assertIn("+FROM debian:12.9", s["diff"])
         self.assertTrue(Path(s["fix_report"]).exists())
 

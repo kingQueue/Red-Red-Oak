@@ -1,4 +1,4 @@
-"""Offline tests: python test_vulnscan.py  (no Docker or Trivy needed)."""
+"""Offline tests: python test_redredoak.py  (no Docker or Trivy needed)."""
 import datetime as dt
 import io
 import json
@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 import claude_hook
-import vulnscan
+import redredoak
 
 SAMPLE = {
     "Results": [
@@ -33,7 +33,7 @@ SAMPLE = {
 
 class Normalize(unittest.TestCase):
     def test_flatten_dedupe_sort(self):
-        f = vulnscan.normalize(SAMPLE)
+        f = redredoak.normalize(SAMPLE)
         self.assertEqual(len(f), 4)
         self.assertEqual(f[0]["id"], "CVE-2024-0001")
         self.assertEqual(f[0]["cvss"], 9.8)  # NVD preferred
@@ -43,7 +43,7 @@ class Normalize(unittest.TestCase):
         self.assertEqual(req["pkg_type"], "pip")
 
     def test_counts(self):
-        c = vulnscan.counts(vulnscan.normalize(SAMPLE))
+        c = redredoak.counts(redredoak.normalize(SAMPLE))
         self.assertEqual(c["CRITICAL"], {"total": 1, "fixable": 1})
         self.assertEqual(c["HIGH"], {"total": 2, "fixable": 1})
 
@@ -51,30 +51,30 @@ class Normalize(unittest.TestCase):
 class OsInfo(unittest.TestCase):
     def test_eol(self):
         r = {"Metadata": {"OS": {"Family": "alpine", "Name": "3.14.10", "EOSL": True}}}
-        self.assertEqual(vulnscan.os_info(r), {"family": "alpine", "version": "3.14.10", "eol": True})
-        self.assertFalse(vulnscan.os_info({})["eol"])
+        self.assertEqual(redredoak.os_info(r), {"family": "alpine", "version": "3.14.10", "eol": True})
+        self.assertFalse(redredoak.os_info({})["eol"])
 
 
 class Policy(unittest.TestCase):
     def setUp(self):
-        self.f = vulnscan.normalize(SAMPLE)
-        self.cfg = dict(vulnscan.DEFAULTS)
+        self.f = redredoak.normalize(SAMPLE)
+        self.cfg = dict(redredoak.DEFAULTS)
 
     def ids(self, rows):
         return sorted(r["id"] for r in rows)
 
     def test_default_blocks_fixable_high_and_up(self):
-        b, _ = vulnscan.apply_policy(self.f, self.cfg, "img:1")
+        b, _ = redredoak.apply_policy(self.f, self.cfg, "img:1")
         self.assertEqual(self.ids(b), ["CVE-2024-0001", "GHSA-xxxx"])
 
     def test_all_severities_includes_unfixed(self):
         self.cfg["fixable_only"] = False
-        b, _ = vulnscan.apply_policy(self.f, self.cfg, "img:1")
+        b, _ = redredoak.apply_policy(self.f, self.cfg, "img:1")
         self.assertIn("CVE-2024-0002", self.ids(b))
 
     def test_critical_only(self):
         self.cfg["fail_on"] = "CRITICAL"
-        b, _ = vulnscan.apply_policy(self.f, self.cfg, "img:1")
+        b, _ = redredoak.apply_policy(self.f, self.cfg, "img:1")
         self.assertEqual(self.ids(b), ["CVE-2024-0001"])
 
     def test_ignore_list_and_expiry(self):
@@ -83,13 +83,13 @@ class Policy(unittest.TestCase):
             {"id": "GHSA-xxxx", "reason": "not reachable", "expires": "2027-01-31"},
             {"id": "CVE-2024-0001", "reason": "old", "expires": "2026-01-01"},  # expired
         ]
-        b, ig = vulnscan.apply_policy(self.f, self.cfg, "img:1", today)
+        b, ig = redredoak.apply_policy(self.f, self.cfg, "img:1", today)
         self.assertEqual(self.ids(b), ["CVE-2024-0001"])
         self.assertEqual(self.ids(ig), ["GHSA-xxxx"])
 
     def test_ignore_scoped_to_image(self):
         self.cfg["ignore"] = [{"id": "GHSA-xxxx", "image": "other/*"}]
-        b, _ = vulnscan.apply_policy(self.f, self.cfg, "mine/app:1")
+        b, _ = redredoak.apply_policy(self.f, self.cfg, "mine/app:1")
         self.assertIn("GHSA-xxxx", self.ids(b))
 
 
@@ -132,33 +132,33 @@ class Hook(unittest.TestCase):
 
     def test_blocked(self):
         res = {"passed": False, "blocking": [{"id": "CVE-1"}]}
-        with mock.patch.object(vulnscan, "scan", return_value=res), \
-             mock.patch.object(vulnscan, "format_result", return_value="details"):
+        with mock.patch.object(redredoak, "scan", return_value=res), \
+             mock.patch.object(redredoak, "format_result", return_value="details"):
             out = self.run_hook("docker push x/y:1")
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn("details", out["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_scan_error_fails_closed(self):
-        with mock.patch.object(vulnscan, "scan", side_effect=vulnscan.ScanError("docker down")):
+        with mock.patch.object(redredoak, "scan", side_effect=redredoak.ScanError("docker down")):
             out = self.run_hook("docker push x/y:1")
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_chained_build_push_hint(self):
-        err = vulnscan.ScanError("image 'x/y:1' is not in the local Docker engine")
-        with mock.patch.object(vulnscan, "scan", side_effect=err):
+        err = redredoak.ScanError("image 'x/y:1' is not in the local Docker engine")
+        with mock.patch.object(redredoak, "scan", side_effect=err):
             out = self.run_hook("docker build -t x/y:1 . && docker push x/y:1")
         reason = out["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn("separate command", reason)
 
     def test_crash_fails_closed(self):
-        with mock.patch.object(vulnscan, "scan", side_effect=RuntimeError("boom")):
+        with mock.patch.object(redredoak, "scan", side_effect=RuntimeError("boom")):
             out = self.run_hook("docker push x/y:1")
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_pass(self):
         res = {"passed": True}
-        with mock.patch.object(vulnscan, "scan", return_value=res), \
-             mock.patch.object(vulnscan, "format_result", return_value="ok"):
+        with mock.patch.object(redredoak, "scan", return_value=res), \
+             mock.patch.object(redredoak, "format_result", return_value="ok"):
             out = self.run_hook("docker push x/y:1")
         self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
         self.assertIn("passed", out["systemMessage"])

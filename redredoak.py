@@ -28,7 +28,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-CONFIG_PATH = Path(os.environ.get("VULNSCAN_CONFIG", ROOT / "vulnscan.config.json"))
+CONFIG_PATH = Path(os.environ.get("REDREDOAK_CONFIG", ROOT / "redredoak.config.json"))
 
 SEVERITIES = ["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
 RANK = {s: i for i, s in enumerate(SEVERITIES)}
@@ -124,7 +124,7 @@ def trivy_cmd(cfg: dict, args: list[str]) -> list[str]:
         return ["trivy", *args, "--cache-dir", str(ROOT / ".cache" / "trivy")]
     return ["docker", "run", "--rm",
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
-            "-v", "vulnscan-trivy-cache:/root/.cache/",
+            "-v", "redredoak-trivy-cache:/root/.cache/",
             cfg["trivy_image"], *args]
 
 
@@ -507,7 +507,7 @@ def cmd_doctor(a, cfg) -> int:
                                              "anthropic": "ANTHROPIC_API_KEY"}.get(prov, "")
     print(f"repair:  provider {prov}, model {cfg.get('fix_model') or ('first installed of ' + ', '.join(cfg['fix_models']) if prov == 'ollama' else 'provider default')}"
           + (f", key ${key_env} {'set' if os.environ.get(key_env) else 'NOT set'}" if key_env else "")
-          + "  (test it: vulnscan.py model-check)")
+          + "  (test it: redredoak.py model-check)")
     return 0 if ok else 2
 
 
@@ -581,9 +581,9 @@ def cmd_model_check(a, cfg) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     global CONFIG_PATH
-    p = argparse.ArgumentParser(prog="vulnscan", description=__doc__.split("\n")[0])
-    p.add_argument("--config", help="config file (default: vulnscan.config.json next to this "
-                                    "script, or $VULNSCAN_CONFIG)")
+    p = argparse.ArgumentParser(prog="redredoak", description=__doc__.split("\n")[0])
+    p.add_argument("--config", help="config file (default: redredoak.config.json next to this "
+                                    "script, or $REDREDOAK_CONFIG)")
     p.add_argument("--no-banner", action="store_true", help="don't print the startup banner")
     sub = p.add_subparsers(dest="cmd", required=True)
     model_args = _model_parser()
@@ -647,13 +647,13 @@ def main(argv: list[str] | None = None) -> int:
             pass
     if a.config:
         CONFIG_PATH = Path(a.config)
-    if not (a.no_banner or getattr(a, "json", False) or os.environ.get("VULNSCAN_NO_BANNER")):
+    if not (a.no_banner or getattr(a, "json", False) or os.environ.get("REDREDOAK_NO_BANNER")):
         import banner
         banner.show()
     try:
         cfg = load_config(CONFIG_PATH)
         if not cfg.get("enabled", True) and a.cmd == "scan":
-            print("vulnscan is disabled in the config; skipping.")
+            print("redredoak is disabled in the config; skipping.")
             return 0
         return a.fn(a, cfg)
     except ScanError as e:
@@ -662,6 +662,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    # fixer/llm/rootcause `import vulnscan`; make that this module so ScanError is one class
-    sys.modules.setdefault("vulnscan", sys.modules[__name__])
+    # fixer/llm/rootcause `import redredoak`; make that this module so ScanError is one class
+    sys.modules.setdefault("redredoak", sys.modules[__name__])
     sys.exit(main())

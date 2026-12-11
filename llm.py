@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-from vulnscan import ScanError
+from redredoak import ScanError
 
 PROVIDERS = ("ollama", "openai", "anthropic")
 DEFAULT_BASE = {"ollama": "http://127.0.0.1:11434",

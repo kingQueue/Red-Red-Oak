@@ -4,13 +4,13 @@ param(
     [Parameter(Mandatory = $true)][string]$Image,
     [switch]$AllTags
 )
-$scanner = Join-Path $PSScriptRoot 'vulnscan.py'
+$scanner = Join-Path $PSScriptRoot 'redredoak.py'
 $scanArgs = @('scan', $Image)
 if ($AllTags) { $scanArgs += '--all-tags' }
 
 python $scanner @scanArgs
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "Not pushing $Image (vulnscan exit code $LASTEXITCODE)." -ForegroundColor Red
+    Write-Host "Not pushing $Image (redredoak exit code $LASTEXITCODE)." -ForegroundColor Red
     exit $LASTEXITCODE
 }
 if ($AllTags) { docker push --all-tags $Image } else { docker push $Image }

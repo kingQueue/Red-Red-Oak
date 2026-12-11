@@ -1,6 +1,6 @@
 """Startup banner: an old red oak (giant furrowed trunk, mossy root flare, a person for scale)
 and the name in big letters. Printed to stderr so piped/JSON output stays clean.
-Disable with --no-banner or VULNSCAN_NO_BANNER=1."""
+Disable with --no-banner or REDREDOAK_NO_BANNER=1."""
 from __future__ import annotations
 
 import os
