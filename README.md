@@ -1,4 +1,4 @@
-# Red Red Oak — local_docker_image_vuln_scanner
+# Red Red Oak
 
 ```
  ____   _____  ____      ____   _____  ____       ___      _     _  __
