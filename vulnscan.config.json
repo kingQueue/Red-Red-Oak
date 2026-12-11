@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "engine": "auto",
+  "trivy_image": "aquasec/trivy:latest",
+  "fail_on": "HIGH",
+  "fixable_only": true,
+  "pkg_types": "os,library",
+  "reports_dir": "reports",
+  "cache_hours": 6,
+  "sbom": true,
+  "block_eol_os": true,
+  "timeout_sec": 900,
+  "ignore": []
+}
