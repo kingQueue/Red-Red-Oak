@@ -45,6 +45,11 @@ DEFAULTS: dict = {
     "sbom": True,
     "block_eol_os": True,                # block images whose OS no longer gets security fixes
     "timeout_sec": 900,
+    "ollama_url": "http://127.0.0.1:11434",
+    "fix_models": ["qwen3-coder:30b", "qwen3:30b-a3b-instruct-2507-q4_K_M", "qwen4:latest"],
+    "fix_num_ctx": 32768,
+    "fix_max_attempts": 4,
+    "fix_build_timeout_sec": 1800,
     "ignore": [],                        # [{"id": "CVE-..", "reason": "..", "expires": "YYYY-MM-DD", "image": "glob"}]
 }
 
@@ -469,6 +474,16 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("rescan", help="re-scan recently scanned images against today's CVE data")
     r.add_argument("--days", type=int, default=30)
     r.set_defaults(fn=cmd_rescan)
+
+    f = sub.add_parser("fix", help="auto-repair with a local Ollama model, rebuild, rescan, verify")
+    f.add_argument("image")
+    f.add_argument("-f", "--dockerfile", default="Dockerfile")
+    f.add_argument("--context", help="build context (default: the Dockerfile's folder)")
+    f.add_argument("--model", help="Ollama model (default: first installed of fix_models)")
+    f.add_argument("--attempts", type=int, help="max repair attempts (default: fix_max_attempts)")
+    f.add_argument("--no-retag", action="store_true",
+                   help="leave the verified image as the candidate tag only")
+    f.set_defaults(fn=lambda a, cfg: __import__("fixer").cmd_fix(a, cfg))
 
     sub.add_parser("db-update", help="download the vulnerability databases").set_defaults(fn=cmd_db_update)
     sub.add_parser("doctor", help="check Docker, the engine and the config").set_defaults(fn=cmd_doctor)

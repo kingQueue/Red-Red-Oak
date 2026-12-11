@@ -2,3 +2,4 @@ reports/
 .cache/
 __pycache__/
 *.pyc
+.vulnscan-backup/

@@ -39,6 +39,37 @@ Reports go to `reports/<image>/<timestamp>.json` (plus `.cdx.json` SBOM), and
 `reports/index.jsonl` keeps the history used by `rescan` and the cache.
 A result is reused for the same image ID for `cache_hours`.
 
+## Auto-repair (`fix`)
+
+```powershell
+python vulnscan.py fix myapp:dev -f path\to\Dockerfile [--context DIR] [--model NAME] [--attempts N]
+```
+
+A local Ollama model repairs the image, and the scanner proves the repair worked:
+
+1. Scan the image and collect the blocking findings.
+2. Give the model the Dockerfile, the dependency manifests in the build context
+   (requirements.txt, package.json, go.mod, pom.xml, …), the OS and its end-of-life status,
+   the image's layer history, and the findings grouped by package with their fixed versions.
+3. Apply its edits. It may only change the files it was given, inside the build context.
+4. `docker build --pull` to a candidate tag, rescan it, and compare against the original:
+   which CVEs are gone, which are still there, and which are new.
+5. If the candidate passes, retag it as the original image and keep the edits. If it made
+   progress, keep the edits and loop with what's left. If the build failed or nothing got
+   better, undo that attempt and give the model the error as feedback.
+
+Originals are backed up to `<context>/.vulnscan-backup/<timestamp>/`, the kept changes are
+printed as a diff, and a `fix-*.json` report is saved next to the scan reports.
+Exit code 0 means every blocking finding is verified gone.
+
+**Model:** `fix_models` in the config is a preference list, and the first one pulled in Ollama is
+used. The default is `qwen3-coder:30b`: code-specialized, 256K context, non-thinking (fast),
+and 18 GB, so it fits alongside Docker. Its context is capped at `fix_num_ctx` (32K), which is
+plenty for a Dockerfile, manifests and a grouped CVE table.
+
+Review the diff before committing: the model edits your Dockerfile and dependency pins, and
+the build runs the steps it wrote.
+
 ## Policy (`vulnscan.config.json`)
 
 - `fail_on` (default `HIGH`): block on this severity and above.
@@ -85,4 +116,5 @@ gcloud services disable containerscanning.googleapis.com --project PROJECT_ID
 
 ```powershell
 python test_vulnscan.py
+python test_fixer.py
 ```

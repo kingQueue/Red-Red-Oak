@@ -10,5 +10,10 @@
   "sbom": true,
   "block_eol_os": true,
   "timeout_sec": 900,
+  "ollama_url": "http://127.0.0.1:11434",
+  "fix_models": ["qwen3-coder:30b", "qwen3:30b-a3b-instruct-2507-q4_K_M", "qwen4:latest"],
+  "fix_num_ctx": 32768,
+  "fix_max_attempts": 4,
+  "fix_build_timeout_sec": 1800,
   "ignore": []
 }

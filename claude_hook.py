@@ -161,7 +161,10 @@ def handle(payload: dict) -> int:
                          "image or bump the listed packages to the 'FIXED IN' version), rebuild, "
                          "and push again. A finding that truly can't be fixed yet goes in the "
                          "'ignore' list of vulnscan.config.json with a reason and expiry date, "
-                         "which the user should approve.")
+                         "which the user should approve. To repair automatically with the local model "
+                         "(rebuilds, rescans and verifies): python "
+                         f"\"{Path(__file__).resolve().parent.as_posix()}/vulnscan.py\" fix IMAGE "
+                         "-f PATH/TO/Dockerfile")
         if errors:
             parts.append("vulnscan could not scan, so the push was blocked (fail closed): "
                          + " | ".join(errors))
