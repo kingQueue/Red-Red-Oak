@@ -1,4 +1,4 @@
-"""Startup banner: an old red oak (giant furrowed trunk, mossy root flare, a person for scale)
+"""Startup banner (with the use-at-your-own-risk advisory): an old red oak (giant furrowed trunk, mossy root flare, a person for scale)
 and the name in big letters. Printed to stderr so piped/JSON output stays clean.
 Disable with --no-banner or REDREDOAK_NO_BANNER=1."""
 from __future__ import annotations
@@ -70,12 +70,28 @@ def _paint_tree(tree: str) -> str:
     return "".join(out)
 
 
+ADVISORY = ("ADVISORY: Red Red Oak does not replace GCP container scanning (or any managed "
+            "scanner) for\nproduction-level security. Results can miss vulnerabilities and AI "
+            "repairs can be wrong.\nNo warranty: you use this software at your own risk.")
+
+
 def render(color: bool = False) -> str:
     title = big("Red Red Oak")
     sub = "local container vulnerability scanner  |  scan -> root cause -> repair -> verify"
     if color:
-        return _paint_tree(TREE) + "\n\033[1;31m" + title + "\033[0m\n  " + sub + "\n"
-    return TREE + "\n" + title + "\n  " + sub + "\n"
+        return (_paint_tree(TREE) + "\n\033[1;31m" + title + "\033[0m\n  " + sub + "\n\n"
+                + "\033[1;33m" + ADVISORY + "\033[0m\n")
+    return TREE + "\n" + title + "\n  " + sub + "\n\n" + ADVISORY + "\n"
+
+
+def show_advisory(stream=None) -> None:
+    """Advisory alone, for runs with the banner turned off."""
+    stream = stream or sys.stderr
+    try:
+        stream.write(ADVISORY.replace("\n", " ") + "\n")
+        stream.flush()
+    except (UnicodeEncodeError, OSError):
+        pass
 
 
 def show(stream=None) -> None:

@@ -255,6 +255,8 @@ class Cli(unittest.TestCase):
         self.assertIn("|_| \\_\\", out)       # big R
         self.assertIn("(o_o)", out)           # person for scale
         self.assertNotIn("\033[", out)        # no colour when not a terminal
+        self.assertIn("at your own risk", out)
+        self.assertIn("production-level security", out)
 
 
 class RepairOrder(unittest.TestCase):

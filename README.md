@@ -8,9 +8,16 @@
 |_| \_\|_____||____/    |_| \_\|_____||____/     \___/ /_/   \_\|_|\_\
 ```
 
-A local replacement for GCP Artifact Analysis container scanning. Images are scanned on
-your machine **before** they are pushed, so you can turn off scanning in GCP (and stop paying
-per image scanned).
+A local, pre-push container vulnerability scanner modeled on GCP Artifact Analysis container
+scanning. Images are scanned on your machine **before** they are pushed.
+
+> [!WARNING]
+> **Advisory: use at your own risk.** Red Red Oak is not a substitute for GCP's container
+> scanning (or any other managed scanner) for production-level security. It is a local,
+> best-effort tool: its results depend on Trivy and its public vulnerability databases, it can
+> miss vulnerabilities, and its AI repair feature can propose wrong changes. It comes with no
+> warranty of any kind. Keep a managed scanner in place for production images, and review
+> every result and change yourself.
 
 | GCP container scanning | Here |
 |---|---|
@@ -200,6 +207,9 @@ Note: the hook only covers pushes Claude makes. For your own pushes use `scan-pu
 and builds that run in Cloud Build (`gcloud builds submit`) never pass through here.
 
 ## Turning off GCP scanning
+
+See the advisory at the top first: for production images, keep GCP scanning (or another
+managed scanner) on. Only turn it off where you accept the risk, such as dev or test projects.
 
 ```powershell
 gcloud services disable containerscanning.googleapis.com --project PROJECT_ID

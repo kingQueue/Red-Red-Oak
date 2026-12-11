@@ -584,7 +584,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="redredoak", description=__doc__.split("\n")[0])
     p.add_argument("--config", help="config file (default: redredoak.config.json next to this "
                                     "script, or $REDREDOAK_CONFIG)")
-    p.add_argument("--no-banner", action="store_true", help="don't print the startup banner")
+    p.add_argument("--no-banner", action="store_true", help="don't print the startup banner (the one-line advisory is still shown)")
     sub = p.add_subparsers(dest="cmd", required=True)
     model_args = _model_parser()
 
@@ -647,9 +647,11 @@ def main(argv: list[str] | None = None) -> int:
             pass
     if a.config:
         CONFIG_PATH = Path(a.config)
+    import banner
     if not (a.no_banner or getattr(a, "json", False) or os.environ.get("REDREDOAK_NO_BANNER")):
-        import banner
-        banner.show()
+        banner.show()  # includes the advisory
+    else:
+        banner.show_advisory()  # stderr, so --json output on stdout stays valid
     try:
         cfg = load_config(CONFIG_PATH)
         if not cfg.get("enabled", True) and a.cmd == "scan":
