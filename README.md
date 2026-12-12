@@ -265,7 +265,7 @@ Branches: `develop` (integration) -> pull request -> `main` -> **promote main to
    - clean image -> approve **`redredoak-push`** to push the exact image that was scanned
      (only on `prod`, only when a registry is configured);
    - blocked image -> approve **`redredoak-fix`** to have Gemini propose edits, rebuild,
-     rescan and verify. A new report appears, the changed files go to a `redredoak/fix-<run>`
+     rescan and verify. A new report appears, the changed files go to a `redredoak/fix-<branch>-<run>`
      branch for a pull request, and if the rescan is clean you get a second **`redredoak-push`**
      approval for the fixed image. Reject (or ignore) to stop: nothing is pushed.
 
