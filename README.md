@@ -46,6 +46,7 @@ own metadata, so the same image gives the same result every time. A model is onl
 ## Usage
 
 ```powershell
+python redredoak.py run myapp:dev -f Dockerfile  # everything in one command, with a live status bar
 python redredoak.py doctor                      # check Docker, engine, config
 python redredoak.py scan myapp:dev              # scan + apply policy (exit 0 pass, 1 blocked, 2 error)
 python redredoak.py scan myapp:dev -v           # also list every finding
@@ -65,6 +66,38 @@ output stays clean.
 Reports go to `reports/<image>/<timestamp>.json` (plus `.cdx.json` SBOM), and
 `reports/index.jsonl` keeps the history used by `rescan` and the cache.
 A result is reused for the same image ID for `cache_hours`.
+
+## One command: `run`
+
+```powershell
+python redredoak.py run myapp:dev -f path\to\Dockerfile [--build] [--skip-db-update] [--report-only] [model flags]
+```
+
+`run` (alias `all`) does every step in order and shows a status bar on the last line of the
+terminal with the stage name, stage number, percent complete and elapsed time:
+
+```
+ /  44% [#############-----------------] stage 5/8  00:41  root-cause analysis (deterministic; no AI)
+```
+
+| Stage | % | What happens |
+|---|---|---|
+| 1 preflight | 0-3 | Docker is running, scan engine found |
+| 2 db | 3-10 | refresh the Trivy vulnerability databases (`--skip-db-update` skips it) |
+| 3 build | 10-20 | build the image from the Dockerfile, only with `--build` or if it is not in the local engine |
+| 4 scan | 20-40 | Trivy scan and policy check (no AI) |
+| 5 report | 40-48 | root-cause report, printed and saved (no AI) |
+| 6 model | 48-52 | connect the repair model, check the original image runs |
+| 7 repair | 52-96 | each attempt: ask the model, build the candidate, runtime check, rescan |
+| 8 finish | 96-100 | summary, diff, retag if verified |
+
+Inside long stages (scan, model reply, build) the percent moves on an estimate of the
+stage's usual length, so it never stands still, but it never passes the stage's share until
+the step really finishes. An image that already passes stops after stage 4 at 100%.
+`--report-only` stops after stage 5. When the output is not a terminal (pipe, CI log) the bar
+is replaced by one `[ 20%] stage 4/8: ...` line per stage; `--no-progress` turns both off.
+It accepts every `fix` and model flag (`--provider`, `--model`, `--attempts`, `--no-retag`, ...)
+and uses the same exit codes: 0 pass or fixed, 1 still blocked, 2 error.
 
 ## Root-cause report (`report`)
 
@@ -222,5 +255,6 @@ gcloud services disable containerscanning.googleapis.com --project PROJECT_ID
 python test_redredoak.py
 python test_fixer.py
 python test_rootcause.py
+python test_progress.py
 ```
 All offline: no Docker, model or network needed.

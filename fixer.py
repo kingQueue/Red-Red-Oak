@@ -299,12 +299,14 @@ def diff_text(backup: Path, allowed: dict[str, Path]) -> str:
 # --------------------------------------------------------------------------- main loop
 
 def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attempts: int | None = None,
-           retag: bool = True, log=print) -> dict:
+           retag: bool = True, log=print, stage=None) -> dict:
+    stage = stage or (lambda *a, **k: None)
     dockerfile, context = dockerfile.resolve(), context.resolve()
     if not dockerfile.is_file():
         raise ScanError(f"Dockerfile not found: {dockerfile}")
     max_attempts = max_attempts or int(cfg.get("fix_max_attempts", 3))
 
+    stage("scan", image)
     log(f"[1/5] scanning {image} (Trivy vulnerability databases; no AI)")
     base = redredoak.scan(image, cfg, use_cache=False, sbom=False)
     if base["passed"]:
@@ -315,6 +317,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     log(f"      {len(original_blocking)} blocking finding(s)"
         + (", OS is end-of-life" if base.get("eol_block") else ""))
 
+    stage("report")
     log("[2/5] root-cause analysis (deterministic; no AI)")
     vendored = pip_vendored(image)
     analysis = rootcause.analyze(base, cfg, dockerfile, context, vendored)
@@ -325,6 +328,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     if cfg.get("_report_only"):
         return {"status": "report_only", "image": image, "rootcause_report": str(rc_path)}
 
+    stage("model")
     model = pick_model(cfg)
     log(f"[3/5] repair model: {model.describe() if hasattr(model, 'describe') else model}")
     if getattr(model, "cloud", False):
@@ -366,6 +370,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     feedback, attempts, best, idle = "", [], None, 0
 
     for n in range(1, max_attempts + 1):
+        stage("repair", attempt=n, of=max_attempts, step="ask")
         log(f"[4/5] attempt {n}/{max_attempts}: asking the model "
             f"({len(current_blocking)} blocking finding(s) left)")
         snapshot = {rel: p.read_text(encoding="utf-8") for rel, p in allowed.items()}
@@ -397,6 +402,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
             feedback = "You returned no changes. The findings above are still present; change something."
             continue
 
+        stage("repair", attempt=n, of=max_attempts, step="build")
         log(f"      building candidate {candidate} (changed: {', '.join(changed)})")
         ok, build_log = docker_build(dockerfile, context, candidate, build_timeout)
         if not ok:
@@ -411,6 +417,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
             continue
 
         if gate:
+            stage("repair", attempt=n, of=max_attempts, step="smoke")
             ok, smoke_out = smoke(candidate, cfg)
             if not ok:
                 for rel, text in snapshot.items():
@@ -424,6 +431,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
                 log("      runtime check failed; edit reverted")
                 continue
 
+        stage("repair", attempt=n, of=max_attempts, step="rescan")
         log("[5/5] rescanning the candidate (Trivy; no AI)")
         res = redredoak.scan(candidate, cfg, use_cache=False, sbom=False)
         # judge the candidate as the original image (ignore-list globs, etc.)
@@ -458,6 +466,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
                         "reverted. Try a different approach (e.g. a newer base tag, an explicit "
                         "upgrade step, or removing unneeded packages).")
 
+    stage("finish")
     success = bool(best) and best["blocking"] == 0 and not best["eol"]
     remaining = [] if success else (current_blocking if best else original_blocking)
     if success and retag:
@@ -481,7 +490,8 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     return summary
 
 
-def cmd_fix(a, cfg) -> int:
+def fix_options(a, cfg) -> tuple[Path, Path]:
+    """Apply the fix/run flags to cfg; return (dockerfile, context)."""
     dockerfile = Path(a.dockerfile)
     context = Path(a.context) if a.context else dockerfile.resolve().parent
     redredoak.apply_model_args(a, cfg)
@@ -493,22 +503,32 @@ def cmd_fix(a, cfg) -> int:
         cfg["fix_smoke_cmd"] = a.smoke_cmd
     if a.no_smoke:
         cfg["fix_smoke"] = False
-    s = repair(a.image, dockerfile, context, cfg, max_attempts=a.attempts, retag=not a.no_retag)
+    return dockerfile, context
+
+
+def print_summary(s: dict, out=print) -> int:
+    """Print a repair() summary; return the exit code."""
     if s["status"] == "nothing_to_fix":
         return 0
     if s["status"] == "report_only":
         return 1
-    print()
-    print({"fixed": "[FIXED] all blocking findings verified gone",
-           "partial": "[PARTIAL] some findings fixed; the image still fails the policy",
-           "failed": "[FAILED] no attempt improved the image; files restored"}[s["status"]])
+    out()
+    out({"fixed": "[FIXED] all blocking findings verified gone",
+         "partial": "[PARTIAL] some findings fixed; the image still fails the policy",
+         "failed": "[FAILED] no attempt improved the image; files restored"}[s["status"]])
     if s.get("runtime_check", "on") != "on":
-        print(f"Runtime check {s['runtime_check'][:300]}")
+        out(f"Runtime check {s['runtime_check'][:300]}")
     if s.get("remaining"):
-        print(f"\nStill blocking ({len(s['remaining'])}) -- fix by hand, rerun `fix`, or add a "
-              "reasoned, expiring entry to the ignore list:")
-        print(redredoak.format_findings([{**f, "cvss": None} for f in s["remaining"]]))
+        out(f"\nStill blocking ({len(s['remaining'])}) -- fix by hand, rerun `fix`, or add a "
+            "reasoned, expiring entry to the ignore list:")
+        out(redredoak.format_findings([{**f, "cvss": None} for f in s["remaining"]]))
     if s["diff"]:
-        print("\nChanges kept (review before committing):\n" + s["diff"])
-    print(f"backup: {s['backup']}\nfix report: {s['fix_report']}")
+        out("\nChanges kept (review before committing):\n" + s["diff"])
+    out(f"backup: {s['backup']}\nfix report: {s['fix_report']}")
     return 0 if s["status"] == "fixed" else 1
+
+
+def cmd_fix(a, cfg) -> int:
+    dockerfile, context = fix_options(a, cfg)
+    s = repair(a.image, dockerfile, context, cfg, max_attempts=a.attempts, retag=not a.no_retag)
+    return print_summary(s)

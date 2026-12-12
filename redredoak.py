@@ -579,6 +579,52 @@ def cmd_model_check(a, cfg) -> int:
     return 0 if ok else 2
 
 
+def cmd_run(a, cfg) -> int:
+    """Every step in one command, with a live status bar: preflight, database update, build (if
+    needed), scan, root-cause report, then repair, rebuild, rescan and verify."""
+    import fixer
+    import progress
+    dockerfile, context = fixer.fix_options(a, cfg)
+    bar = progress.StatusBar(enabled=not a.no_progress)
+    with bar:
+        bar.stage("preflight")
+        ok, msg = docker_ok()
+        if not ok:
+            raise ScanError(f"Docker is not running ({msg}). Start Docker Desktop and retry.")
+        bar.log(f"docker: ok, server {msg}; engine: {pick_engine(cfg)}")
+
+        if not a.skip_db_update:
+            bar.stage("db")
+            for flag in ("--download-db-only", "--download-java-db-only"):
+                r = _run(trivy_cmd(cfg, ["image", flag]), int(cfg["timeout_sec"]), "trivy db update")
+                if r.returncode != 0:  # not fatal: the scan fetches the database itself
+                    bar.log(f"warning: trivy {flag} failed: {r.stderr.strip()[-300:]}", file=sys.stderr)
+
+        exists = _run(["docker", "image", "inspect", a.image], 60,
+                      "docker image inspect").returncode == 0
+        if not dockerfile.is_file():
+            raise ScanError(f"Dockerfile not found: {dockerfile.resolve()} (pass -f; for a scan and "
+                            f"report without a Dockerfile use `report {a.image}`)")
+        if a.build or not exists:
+            bar.stage("build", a.image)
+            bar.log(f"building {a.image} from {dockerfile}"
+                    + ("" if exists else " (the image is not in the local Docker engine)"))
+            ok, blog = fixer.docker_build(dockerfile, context, a.image,
+                                          int(cfg.get("fix_build_timeout_sec", 1800)))
+            if not ok:
+                raise ScanError("docker build failed:\n" + blog[-1500:])
+
+        s = fixer.repair(a.image, dockerfile, context, cfg, max_attempts=a.attempts,
+                         retag=not a.no_retag, log=bar.log, stage=bar.stage)
+        rc = fixer.print_summary(s, out=bar.log)
+        bar.done({"nothing_to_fix": f"PASS: {a.image} meets the policy",
+                  "report_only": "BLOCKED: root-cause report saved (no repair requested)",
+                  "fixed": f"FIXED: {a.image} now meets the policy",
+                  "partial": "PARTIAL: some findings fixed, the image still fails the policy",
+                  "failed": "FAILED: no attempt improved the image"}[s["status"]])
+    return rc
+
+
 def main(argv: list[str] | None = None) -> int:
     global CONFIG_PATH
     p = argparse.ArgumentParser(prog="redredoak", description=__doc__.split("\n")[0])
@@ -631,6 +677,27 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--no-retag", action="store_true",
                    help="leave the verified image as the candidate tag only")
     f.set_defaults(fn=lambda a, cfg: __import__("fixer").cmd_fix(a, cfg))
+
+    rn = sub.add_parser("run", aliases=["all"], parents=[model_args],
+                        help="every step in one command with a live status bar: preflight, DB "
+                             "update, build if needed, scan, root-cause report, repair, verify")
+    rn.add_argument("image")
+    rn.add_argument("-f", "--dockerfile", default="Dockerfile")
+    rn.add_argument("--context", help="build context (default: the Dockerfile's folder)")
+    rn.add_argument("--build", action="store_true",
+                    help="rebuild the image from the Dockerfile first (automatic if it is missing)")
+    rn.add_argument("--skip-db-update", action="store_true",
+                    help="don't refresh the vulnerability databases first")
+    rn.add_argument("--report-only", action="store_true",
+                    help="stop after the root-cause report (no model is contacted)")
+    rn.add_argument("--details", type=int, help="CVEs shown in detail in the report (default 10)")
+    rn.add_argument("--attempts", type=int, help="max repair attempts (default: fix_max_attempts)")
+    rn.add_argument("--smoke-cmd", help="command that must exit 0 inside the rebuilt image")
+    rn.add_argument("--no-smoke", action="store_true", help="skip the runtime check")
+    rn.add_argument("--no-retag", action="store_true",
+                    help="leave the verified image as the candidate tag only")
+    rn.add_argument("--no-progress", action="store_true", help="no status bar or stage lines")
+    rn.set_defaults(fn=cmd_run)
 
     mc = sub.add_parser("model-check", parents=[model_args],
                         help="send a tiny request to the configured repair model")
