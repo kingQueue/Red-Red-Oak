@@ -311,7 +311,8 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     base = redredoak.scan(image, cfg, use_cache=False, sbom=False)
     if base["passed"]:
         log("Nothing to fix: the image already passes the policy.")
-        return {"status": "nothing_to_fix", "image": image}
+        return {"status": "nothing_to_fix", "image": image, "remaining": [],
+                "nonblocking": base.get("total", 0), "scan_report": base.get("report", "")}
     original_blocking = base["blocking"]
     orig_keys = _keys(original_blocking)
     log(f"      {len(original_blocking)} blocking finding(s)"
@@ -326,7 +327,10 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     log(report_text)
     log(f"      root-cause report saved: {rc_path}")
     if cfg.get("_report_only"):
-        return {"status": "report_only", "image": image, "rootcause_report": str(rc_path)}
+        return {"status": "report_only", "image": image, "rootcause_report": str(rc_path),
+                "remaining": _remaining(original_blocking), "causes": _causes(analysis),
+                "nonblocking": base.get("total", len(original_blocking)) - len(original_blocking),
+                "scan_report": base.get("report", "")}
 
     stage("model")
     model = pick_model(cfg)
@@ -443,7 +447,8 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         fixed = orig_keys - new_keys
         rec.update({"fixed": len(fixed), "still_present": len(orig_keys & new_block_keys),
                     "introduced": len(new_block_keys - orig_keys), "blocking": len(new_blocking),
-                    "eol": new_eol, "report": res["report"]})
+                    "eol": new_eol, "report": res["report"],
+                    "nonblocking": len(new_findings) - len(new_blocking)})
         attempts.append(rec)
         log(f"      verified: {len(fixed)}/{len(orig_keys)} original findings gone, "
             f"{rec['still_present']} still blocking, {rec['introduced']} newly introduced, "
@@ -479,8 +484,9 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         "rootcause_report": str(rc_path),
         "original_blocking": len(orig_keys), "attempts": attempts, "diff": diff,
         "runtime_check": "on" if gate else ("off: " + smoke_note if smoke_note else "off"),
-        "remaining": [{k: f[k] for k in ("id", "severity", "package", "installed", "fixed",
-                                         "target", "path")} for f in remaining],
+        "remaining": _remaining(remaining), "causes": _causes(analysis),
+        "nonblocking": best["nonblocking"] if best else base.get("total", len(original_blocking)) - len(original_blocking),
+        "scan_report": best["report"] if best else base.get("report", ""),
     }
     rdir = redredoak.reports_dir(cfg) / redredoak._slug(image)
     rdir.mkdir(parents=True, exist_ok=True)
@@ -488,6 +494,20 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     rpath.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     summary["fix_report"] = str(rpath)
     return summary
+
+
+def _remaining(findings: list[dict]) -> list[dict]:
+    return [{k: f.get(k) for k in rootcause.REMAINING_FIELDS} for f in findings]
+
+
+def _causes(analysis: dict) -> list[dict]:
+    return [{k: c.get(k) for k in ("package", "installed", "cause", "action", "fix_to")}
+            for c in analysis.get("causes") or []]
+
+
+def remaining_text(s: dict) -> str:
+    return rootcause.format_remaining(s["image"], s.get("remaining") or [], s.get("causes"),
+                                      s.get("nonblocking"), s.get("scan_report", ""))
 
 
 def fix_options(a, cfg) -> tuple[Path, Path]:
@@ -508,23 +528,20 @@ def fix_options(a, cfg) -> tuple[Path, Path]:
 
 def print_summary(s: dict, out=print) -> int:
     """Print a repair() summary; return the exit code."""
-    if s["status"] == "nothing_to_fix":
-        return 0
-    if s["status"] == "report_only":
-        return 1
+    if s["status"] in ("nothing_to_fix", "report_only"):
+        out()
+        out(remaining_text(s))
+        return 0 if s["status"] == "nothing_to_fix" else 1
     out()
     out({"fixed": "[FIXED] all blocking findings verified gone",
          "partial": "[PARTIAL] some findings fixed; the image still fails the policy",
          "failed": "[FAILED] no attempt improved the image; files restored"}[s["status"]])
     if s.get("runtime_check", "on") != "on":
         out(f"Runtime check {s['runtime_check'][:300]}")
-    if s.get("remaining"):
-        out(f"\nStill blocking ({len(s['remaining'])}) -- fix by hand, rerun `fix`, or add a "
-            "reasoned, expiring entry to the ignore list:")
-        out(redredoak.format_findings([{**f, "cvss": None} for f in s["remaining"]]))
     if s["diff"]:
         out("\nChanges kept (review before committing):\n" + s["diff"])
-    out(f"backup: {s['backup']}\nfix report: {s['fix_report']}")
+    out(f"backup: {s['backup']}\nfix report: {s['fix_report']}\n")
+    out(remaining_text(s))  # last, so it is what stays on screen
     return 0 if s["status"] == "fixed" else 1
 
 

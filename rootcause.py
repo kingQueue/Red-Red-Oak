@@ -508,3 +508,80 @@ def save(a: dict, cfg: dict, text: str) -> Path:
     p.write_text(json.dumps(a, indent=2), encoding="utf-8")
     p.with_suffix(".txt").write_text(text + "\n", encoding="utf-8")
     return p
+
+
+REMAINING_FIELDS = ("id", "severity", "cvss", "package", "installed", "fixed", "pkg_class",
+                    "pkg_type", "target", "path", "title", "url", "cwe", "published",
+                    "cvss_vector", "description")
+
+
+def format_remaining(image: str, remaining: list[dict], causes: list[dict] | None = None,
+                     nonblocking: int | None = None, report: str = "", max_pkgs: int = 15,
+                     per_pkg: int = 5) -> str:
+    """End-of-run summary: every vulnerability that still blocks the image, grouped by package,
+    with its details and what to do about it (deterministic, no AI)."""
+    bar = "=" * 78
+    if not remaining:
+        head = [bar, f"VULNERABILITIES STILL LEFT  {image}  none blocking the policy", bar]
+        if nonblocking:
+            head.append(f"  {nonblocking} lower-severity or unfixable finding(s) remain below the "
+                        "policy threshold (see the JSON report)." + (f"\n  report: {report}" if report else ""))
+            head.append(bar)
+        return "\n".join(head)
+    by_sev: dict[str, int] = {}
+    for f in remaining:
+        by_sev[f.get("severity", "UNKNOWN")] = by_sev.get(f.get("severity", "UNKNOWN"), 0) + 1
+    sev_txt = ", ".join(f"{s} {n}" for s, n in sorted(by_sev.items(),
+                                                       key=lambda kv: -redredoak.RANK.get(kv[0], 0)))
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for f in remaining:
+        groups.setdefault((f.get("package", "?"), f.get("installed", "")), []).append(f)
+    order = sorted(groups.items(), key=lambda kv: (
+        -max(redredoak.RANK.get(f.get("severity"), 0) for f in kv[1]), -len(kv[1]), kv[0][0]))
+    cause_of = {(c.get("package"), c.get("installed")): c for c in causes or []}
+    out = [bar, f"VULNERABILITIES STILL LEFT  {image}", f"  {len(remaining)} blocking finding(s) "
+           f"({sev_txt}) in {len(groups)} package(s)", bar]
+    for (pkg, ver), fs in order[:max_pkgs]:
+        fs = sorted(fs, key=lambda f: (-redredoak.RANK.get(f.get("severity"), 0),
+                                       -(f.get("cvss") or 0), f.get("id", "")))
+        need = needed_fix(ver, [f.get("fixed", "") for f in fs])
+        kind = fs[0].get("pkg_type") or fs[0].get("pkg_class") or ""
+        where = fs[0].get("path") or fs[0].get("target") or ""
+        out.append(f"\n  {pkg} {ver}  ({kind}{', ' + where if where else ''})")
+        out.append(f"    {len(fs)} CVE(s), worst {fs[0].get('severity')}"
+                   + (f"; upgrade to >= {need} to clear all of them" if need else "; no fixed version yet"))
+        c = cause_of.get((pkg, ver))
+        if c:
+            out.append(f"    why:  {c['cause']}")
+            out.append(f"    fix:  {c['action']}")
+        for f in fs[:per_pkg]:
+            cv = f"{f['cvss']:.1f}" if f.get("cvss") is not None else "  - "
+            meta = [f"fixed in {f.get('fixed') or 'n/a'}"]
+            if f.get("published"):
+                meta.append(f"published {f['published']}")
+            if f.get("cwe"):
+                meta.append(", ".join(f["cwe"][:2]))
+            out.append(f"    - {f.get('severity', ''):<8} {cv:>4}  {f.get('id', ''):<18} {'; '.join(meta)}")
+            text = f.get("title") or f.get("description") or ""
+            if text:
+                out.append(f"        {text[:160]}")
+            if f.get("cvss_vector"):
+                out.append(f"        {explain_vector(f['cvss_vector'])}")
+            if f.get("url"):
+                out.append(f"        {f['url']}")
+        if len(fs) > per_pkg:
+            out.append(f"    ... {len(fs) - per_pkg} more CVE(s) in {pkg}: "
+                       + ", ".join(f.get("id", "") for f in fs[per_pkg:per_pkg + 8])
+                       + (" ..." if len(fs) > per_pkg + 8 else ""))
+    if len(order) > max_pkgs:
+        rest = order[max_pkgs:]
+        out.append(f"\n  ... {len(rest)} more package(s), {sum(len(fs) for _, fs in rest)} finding(s): "
+                   + ", ".join(p for (p, _), _ in rest[:12]) + (" ..." if len(rest) > 12 else ""))
+    if nonblocking:
+        out.append(f"\n  plus {nonblocking} lower-severity or unfixable finding(s) below the policy threshold.")
+    out.append("\n  next: rerun with more --attempts, apply the fixes above by hand, or add a "
+               "reasoned, expiring entry to the ignore list.")
+    if report:
+        out.append(f"  full list: {report}")
+    out.append(bar)
+    return "\n".join(out)

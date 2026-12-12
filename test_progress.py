@@ -11,6 +11,7 @@ from unittest import mock
 
 import fixer
 import progress
+import rootcause
 import redredoak
 
 
@@ -166,6 +167,54 @@ class RunCommandTests(unittest.TestCase):
             redredoak.main(["run", "app:1", "--provider", "anthropic", "--skip-db-update"])
             redredoak.main(["all", "app:1", "--report-only"])
         self.assertEqual(m.call_count, 2)
+
+
+class RemainingSummaryTests(unittest.TestCase):
+    F = [{"id": "CVE-1", "severity": "HIGH", "cvss": 7.5, "package": "urllib3", "installed": "1.26.5",
+          "fixed": "2.6.0", "pkg_type": "python-pkg", "path": "site-packages/urllib3",
+          "title": "decompression bomb", "url": "https://x/cve-1", "cwe": ["CWE-409"],
+          "published": "2025-12-05", "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"},
+         {"id": "CVE-2", "severity": "CRITICAL", "cvss": 9.1, "package": "urllib3",
+          "installed": "1.26.5", "fixed": "2.8.0", "title": "proxy TLS override"},
+         {"id": "CVE-3", "severity": "HIGH", "cvss": None, "package": "setuptools",
+          "installed": "70.3.0", "fixed": "78.1.1", "title": "path traversal"}]
+
+    def summary(self, status, remaining):
+        return {"status": status, "image": "app:1", "remaining": remaining, "nonblocking": 12,
+                "scan_report": "r.json", "diff": "", "backup": "b", "fix_report": "f",
+                "causes": [{"package": "urllib3", "installed": "1.26.5", "cause": "direct dependency",
+                            "action": "raise urllib3>=2.8.0", "fix_to": "2.8.0"}]}
+
+    def test_details_grouped_by_package(self):
+        text = fixer.remaining_text(self.summary("partial", self.F))
+        self.assertIn("VULNERABILITIES STILL LEFT  app:1", text)
+        self.assertIn("3 blocking finding(s) (CRITICAL 1, HIGH 2) in 2 package(s)", text)
+        self.assertLess(text.index("urllib3 1.26.5"), text.index("setuptools 70.3.0"))
+        self.assertLess(text.index("CVE-2"), text.index("CVE-1"))  # worst first
+        for want in ("upgrade to >= 2.8.0", "why:  direct dependency", "fix:  raise urllib3>=2.8.0",
+                     "decompression bomb", "https://x/cve-1", "CWE-409", "published 2025-12-05",
+                     "attack vector network", "plus 12 lower-severity", "full list: r.json"):
+            self.assertIn(want, text)
+
+    def test_truncates_long_lists(self):
+        many = [dict(self.F[0], id=f"CVE-{i}") for i in range(30)]
+        text = rootcause.format_remaining("app:1", many, per_pkg=3)
+        self.assertIn("... 27 more CVE(s) in urllib3", text)
+
+    def test_none_left(self):
+        text = fixer.remaining_text(self.summary("fixed", []))
+        self.assertIn("none blocking the policy", text)
+        self.assertIn("12 lower-severity", text)
+
+    def test_printed_last_for_every_outcome(self):
+        for status, rem, rc in (("fixed", [], 0), ("partial", self.F, 1), ("failed", self.F, 1),
+                                ("report_only", self.F, 1), ("nothing_to_fix", [], 0)):
+            lines = []
+            got = fixer.print_summary(self.summary(status, rem), out=lambda *a: lines.append(" ".join(map(str, a))))
+            text = "\n".join(lines)
+            self.assertEqual(got, rc, status)
+            self.assertIn("VULNERABILITIES STILL LEFT", text, status)
+            self.assertTrue(text.rstrip().endswith("=" * 78), status)
 
 
 if __name__ == "__main__":

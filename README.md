@@ -96,6 +96,12 @@ stage's usual length, so it never stands still, but it never passes the stage's 
 the step really finishes. An image that already passes stops after stage 4 at 100%.
 `--report-only` stops after stage 5. When the output is not a terminal (pipe, CI log) the bar
 is replaced by one `[ 20%] stage 4/8: ...` line per stage; `--no-progress` turns both off.
+The last thing `run` (and `fix`) prints is a **VULNERABILITIES STILL LEFT** summary: every
+finding that still blocks the policy, grouped by package (worst first), with the version that
+clears them all, why the package is there and how to fix it (from the root-cause report), and per
+CVE the severity, CVSS score, fixed-in version, publish date, CWE, attack vector in words, title
+and advisory link, plus a count of lower-severity findings below the threshold. With nothing
+left it says so. Long lists are cut to the top packages and CVEs; the JSON report has the rest.
 It accepts every `fix` and model flag (`--provider`, `--model`, `--attempts`, `--no-retag`, ...)
 and uses the same exit codes: 0 pass or fixed, 1 still blocked, 2 error.
 
