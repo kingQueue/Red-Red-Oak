@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import ci_summary
 import fixer
 import progress
 import rootcause
@@ -215,6 +216,36 @@ class RemainingSummaryTests(unittest.TestCase):
             self.assertEqual(got, rc, status)
             self.assertIn("VULNERABILITIES STILL LEFT", text, status)
             self.assertTrue(text.rstrip().endswith("=" * 78), status)
+
+
+class CiSummaryTests(unittest.TestCase):
+    BLOCK = "\n".join(["=" * 78, "VULNERABILITIES STILL LEFT  app:1", "  2 blocking finding(s)", "=" * 78,
+                       "", "  urllib3 1.26.5", "    - HIGH 7.5 CVE-1", "", "=" * 78])
+
+    def test_extracts_whole_block(self):
+        log = "[BLOCKED] app:1\nnoise\n" + self.BLOCK + "\n[100%] BLOCKED (00:10)\n"
+        b = ci_summary.remaining_block(log)
+        self.assertTrue(b.startswith("=" * 78))
+        self.assertIn("CVE-1", b)
+        self.assertNotIn("[100%]", b)
+
+    def test_decisions(self):
+        blocked = ci_summary.render("scan", "[BLOCKED] app:1\n" + self.BLOCK, 1, "app:1", True)
+        self.assertIn("**BLOCKED", blocked)
+        self.assertIn("redredoak-fix", blocked)
+        self.assertNotIn("redredoak-push", blocked)
+        self.assertIn("CVE-1", blocked)
+        clean = ci_summary.render("scan", "[PASS] app:1", 0, "app:1", True)
+        self.assertIn("redredoak-push", clean)
+        self.assertNotIn("redredoak-fix", clean)
+        self.assertIn("Pushing is off", ci_summary.render("scan", "", 0, "app:1", False))
+        log = ("Changes kept (review before committing):\n--- a/Dockerfile\n+RUN x\nbackup: b\n"
+               + self.BLOCK)
+        fixed = ci_summary.render("fix", log, 0, "app:1", True, "redredoak/fix-9")
+        self.assertIn("**FIXED", fixed)
+        self.assertIn("+RUN x", fixed)
+        self.assertIn("redredoak/fix-9", fixed)
+        self.assertIn("ERROR (exit 2)", ci_summary.render("scan", "", 2, "app:1", True))
 
 
 if __name__ == "__main__":

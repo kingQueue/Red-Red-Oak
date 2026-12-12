@@ -253,24 +253,57 @@ Branches: `develop` (integration) -> pull request -> `main` -> **promote main to
 | Workflow | When | What |
 |---|---|---|
 | `ci.yml` | push / PR to develop, main, prod | unit tests, then builds the vulnerable demo and checks the gate blocks it |
-| `scan-gate.yml` | called by your app repos | build -> scan + root-cause report (no AI) -> push to Artifact Registry only if it passes; if blocked and `GEMINI_API_KEY` is set, Gemini proposes a repair (uploaded as a diff, never pushed) |
+| `pipeline.yml` | push to develop or prod | runs the approval gate on the demo image (copy it into app repos) |
+| `scan-gate.yml` | called by `pipeline.yml` or your app repos | the approval gate below |
 | `promote.yml` | manual | fast-forwards `prod` to `main` once CI on main's head is green |
+
+### The approval gate
+
+1. **scan** (automatic): build, Trivy scan, root-cause report (no AI). The run's summary page
+   shows the result, the VULNERABILITIES STILL LEFT block and what you can do next.
+2. Then the run waits for you under **Review deployments**:
+   - clean image -> approve **`redredoak-push`** to push the exact image that was scanned
+     (only on `prod`, only when a registry is configured);
+   - blocked image -> approve **`redredoak-fix`** to have Gemini propose edits, rebuild,
+     rescan and verify. A new report appears, the changed files go to a `redredoak/fix-<run>`
+     branch for a pull request, and if the rescan is clean you get a second **`redredoak-push`**
+     approval for the fixed image. Reject (or ignore) to stop: nothing is pushed.
+
+Gemini is only called inside the approved `redredoak-fix` job. Each approval job first checks
+that its environment really requires a reviewer and fails if not, so a missing setting can't turn
+an approval into an automatic run.
+
+### One-time setup (GitHub website, repository Settings)
+
+1. **Environments** -> New environment `redredoak-fix` -> tick *Required reviewers* and add
+   yourself. Do the same for `redredoak-push`. (Optionally limit `redredoak-push` to the `prod`
+   branch under *Deployment branches and tags*.)
+2. **The Gemini key** (get one at Google AI Studio): Environments -> `redredoak-fix` ->
+   *Environment secrets* -> Add secret, name `GEMINI_API_KEY`. As an environment secret only the
+   approved fix job can read it. (A repository secret with the same name under *Secrets and
+   variables -> Actions* also works, but every workflow in the repo could read it.)
+3. **Pushing to Artifact Registry** (only when you want it): repository variable
+   `REGISTRY_IMAGE` (e.g. `us-central1-docker.pkg.dev/PROJECT/REPO/demo`), and secrets
+   `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_SERVICE_ACCOUNT` for keyless Workload Identity
+   Federation.
+
+For local runs the key is an environment variable on your PC, never a file in the repo:
+`[Environment]::SetEnvironmentVariable("GEMINI_API_KEY", "<key>", "User")`, then open a new
+terminal and use `--provider gemini`.
 
 In an app repository:
 
 ```yaml
+permissions: { contents: write, actions: read, id-token: write }
 jobs:
   image:
     uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@prod
     with:
       image: us-central1-docker.pkg.dev/PROJECT/REPO/app:${{ github.sha }}
-      push: ${{ github.ref == 'refs/heads/main' }}
-    secrets: inherit   # GEMINI_API_KEY, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT
+      allow_push: ${{ github.ref == 'refs/heads/prod' }}
+    secrets: inherit
 ```
-
-Pushing uses keyless Workload Identity Federation (no service-account key file). Locally,
-Gemini is `--provider gemini` (OpenAI-compatible endpoint, key from `$GEMINI_API_KEY`,
-default model `gemini-3.5-flash-lite`).
+(The app repository needs its own `redredoak-fix` / `redredoak-push` environments and key.)
 
 ### Cost compared with GCP scanning
 
