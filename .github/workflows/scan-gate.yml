@@ -1,0 +1,120 @@
+# Reusable pre-push gate. Other repositories call it instead of paying for registry scanning:
+#
+#   jobs:
+#     image:
+#       uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@prod
+#       with:
+#         image: us-central1-docker.pkg.dev/PROJECT/REPO/app:${{ github.sha }}
+#         dockerfile: Dockerfile
+#         push: ${{ github.ref == 'refs/heads/main' }}
+#       secrets: inherit   # GEMINI_API_KEY (optional), GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT
+#
+# Steps: build -> Trivy scan + root-cause report (deterministic, no AI) -> push only if it passes.
+# If it is blocked and GEMINI_API_KEY is set, Gemini proposes a repair; the job still fails and
+# the proposed diff and reports are uploaded as an artifact for a person to review.
+name: scan-gate
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: full image reference to build, scan and (optionally) push
+        type: string
+        required: true
+      dockerfile:
+        type: string
+        default: Dockerfile
+      context:
+        description: build context (default the Dockerfile's folder)
+        type: string
+        default: ""
+      push:
+        description: push the image to the registry when it passes
+        type: boolean
+        default: false
+      repair:
+        description: ask Gemini for a repair when the image is blocked (needs GEMINI_API_KEY)
+        type: boolean
+        default: true
+      gemini_model:
+        type: string
+        default: gemini-3.5-flash-lite
+      attempts:
+        type: number
+        default: 2
+      redredoak_ref:
+        description: Red Red Oak branch or tag to run
+        type: string
+        default: prod
+    secrets:
+      GEMINI_API_KEY:
+        required: false
+      GCP_WORKLOAD_IDENTITY_PROVIDER:
+        required: false
+      GCP_SERVICE_ACCOUNT:
+        required: false
+
+permissions:
+  contents: read
+  id-token: write   # keyless auth to Google Cloud (Workload Identity Federation) for the push
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      REDREDOAK_NO_BANNER: "1"
+      IMAGE: ${{ inputs.image }}
+      DOCKERFILE: ${{ inputs.dockerfile }}
+      CONTEXT: ${{ inputs.context }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: kingQueue/Red-Red-Oak
+          ref: ${{ inputs.redredoak_ref }}
+          path: .redredoak
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
+          echo "CTX=$ctx" >> "$GITHUB_ENV"
+          docker build -f "$DOCKERFILE" -t "$IMAGE" "$ctx"
+      - name: Scan + root-cause report (no AI)
+        id: scan
+        run: |
+          set +e
+          python .redredoak/redredoak.py run "$IMAGE" -f "$DOCKERFILE" --context "$CTX" --report-only
+          echo "rc=$?" >> "$GITHUB_OUTPUT"
+      - name: Gemini repair proposal (blocked images only)
+        if: steps.scan.outputs.rc == '1' && inputs.repair && env.GEMINI_API_KEY != ''
+        run: |
+          set +e
+          python .redredoak/redredoak.py run "$IMAGE" -f "$DOCKERFILE" --context "$CTX" \
+            --skip-db-update --no-retag --provider gemini --model "${{ inputs.gemini_model }}" \
+            --attempts ${{ inputs.attempts }}
+          git diff > .redredoak/reports/proposed-fix.diff
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: redredoak-reports
+          path: .redredoak/reports/
+          retention-days: 30
+      - name: Fail when blocked
+        if: steps.scan.outputs.rc != '0'
+        run: |
+          echo "::error::$IMAGE fails the vulnerability policy (exit ${{ steps.scan.outputs.rc }}); see the redredoak-reports artifact"
+          exit 1
+      - uses: google-github-actions/auth@v2
+        if: inputs.push
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - name: Push to the registry (only reached when the gate passed)
+        if: inputs.push
+        run: |
+          gcloud auth configure-docker "${IMAGE%%/*}" --quiet
+          docker push "$IMAGE"

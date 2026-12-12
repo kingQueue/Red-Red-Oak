@@ -245,6 +245,47 @@ and push each image, so nothing reaches the registry unscanned.
 Note: the hook only covers pushes Claude makes. For your own pushes use `scan-push.ps1`,
 and builds that run in Cloud Build (`gcloud builds submit`) never pass through here.
 
+## CI/CD (GitHub Actions)
+
+Branches: `develop` (integration) -> pull request -> `main` -> **promote main to prod** workflow
+-> `prod`. `prod` is the released version that other repositories run.
+
+| Workflow | When | What |
+|---|---|---|
+| `ci.yml` | push / PR to develop, main, prod | unit tests, then builds the vulnerable demo and checks the gate blocks it |
+| `scan-gate.yml` | called by your app repos | build -> scan + root-cause report (no AI) -> push to Artifact Registry only if it passes; if blocked and `GEMINI_API_KEY` is set, Gemini proposes a repair (uploaded as a diff, never pushed) |
+| `promote.yml` | manual | fast-forwards `prod` to `main` once CI on main's head is green |
+
+In an app repository:
+
+```yaml
+jobs:
+  image:
+    uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@prod
+    with:
+      image: us-central1-docker.pkg.dev/PROJECT/REPO/app:${{ github.sha }}
+      push: ${{ github.ref == 'refs/heads/main' }}
+    secrets: inherit   # GEMINI_API_KEY, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT
+```
+
+Pushing uses keyless Workload Identity Federation (no service-account key file). Locally,
+Gemini is `--provider gemini` (OpenAI-compatible endpoint, key from `$GEMINI_API_KEY`,
+default model `gemini-3.5-flash-lite`).
+
+### Cost compared with GCP scanning
+
+GCP Artifact Analysis charges $0.26 for each new image digest it scans. Here the scan itself
+is Trivy, not a model, so it costs only compute: GitHub-hosted runners are free for public
+repositories (private repositories use the plan's included minutes). Gemini is only called
+when an image is blocked. A repair prompt is about 6k input tokens plus about 3k output tokens
+per attempt, roughly $0.01 per attempt on Flash-Lite ($0.30 / $2.50 per million tokens) or
+$0.02-0.03 on Flash, so even 3 attempts stay well under $0.26. Check current Gemini prices
+before relying on these numbers.
+
+What you give up by turning GCP scanning off: GCP keeps re-checking pushed images against new
+CVEs for 30 days at no extra charge. Here that needs a scheduled `rescan` job. The advisory
+above still applies.
+
 ## Turning off GCP scanning
 
 See the advisory at the top first: for production images, keep GCP scanning (or another

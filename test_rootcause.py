@@ -217,6 +217,26 @@ class Providers(unittest.TestCase):
             self.assertEqual(c.ask("s", "p", {"type": "object"}), {"ok": True})
         self.assertEqual(seen[-1], {"type": "json_object"})
 
+    def test_gemini_uses_openai_protocol_and_defaults(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(redredoak.ScanError):
+                llm.from_config(self.cfg(fix_provider="gemini"))
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "g-test"}, clear=True):
+            c = llm.from_config(self.cfg(fix_provider="gemini"))
+        self.assertEqual(c.model, "gemini-3.5-flash-lite")
+        self.assertEqual(c.base_url, "https://generativelanguage.googleapis.com/v1beta/openai")
+        self.assertTrue(c.cloud)
+        self.assertNotIn("g-test", repr(c) + str(c) + c.describe())
+        calls = []
+
+        def post(url, body, headers=None, timeout=None):
+            calls.append((url, headers))
+            return {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]}
+        with mock.patch.object(c, "_post", side_effect=post):
+            self.assertEqual(c.ask("s", "p", {"type": "object"}), {"ok": True})
+        self.assertEqual(calls[0][0], "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+        self.assertEqual(calls[0][1]["Authorization"], "Bearer g-test")
+
     def test_auth_errors_are_not_retried(self):
         c = llm.ModelClient("openai", "m", "https://api.openai.com/v1", "k")
         with mock.patch.object(c, "_post", side_effect=llm.ModelHTTPError(401, "bad key", "u")) as p:

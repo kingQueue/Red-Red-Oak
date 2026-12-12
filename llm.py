@@ -5,6 +5,7 @@
              Together, Mistral, Gemini's OpenAI endpoint, or local servers such as LM Studio,
              vLLM and llama.cpp (point --base-url at them)
   anthropic  the Anthropic Messages API (Claude)
+  gemini     Google Gemini through its OpenAI-compatible endpoint (key: GEMINI_API_KEY)
 
 API keys come from --api-key, or from an environment variable (--api-key-env, default
 OPENAI_API_KEY / ANTHROPIC_API_KEY). Keys are never written to the config, logs or reports.
@@ -22,12 +23,14 @@ from urllib.parse import urlparse
 
 from redredoak import ScanError
 
-PROVIDERS = ("ollama", "openai", "anthropic")
+PROVIDERS = ("ollama", "openai", "anthropic", "gemini")
 DEFAULT_BASE = {"ollama": "http://127.0.0.1:11434",
                 "openai": "https://api.openai.com/v1",
-                "anthropic": "https://api.anthropic.com"}
-DEFAULT_KEY_ENV = {"ollama": "", "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
-DEFAULT_MODEL = {"anthropic": "claude-opus-5-5"}
+                "anthropic": "https://api.anthropic.com",
+                "gemini": "https://generativelanguage.googleapis.com/v1beta/openai"}
+DEFAULT_KEY_ENV = {"ollama": "", "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY",
+                   "gemini": "GEMINI_API_KEY"}
+DEFAULT_MODEL = {"anthropic": "claude-opus-5-5", "gemini": "gemini-3.5-flash-lite"}
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}
 
 
@@ -120,7 +123,8 @@ class ModelClient:
 
     # ------------------------------------------------------------------ ask
     def ask(self, system: str, prompt: str, schema: dict) -> dict:
-        return getattr(self, f"_ask_{self.provider}")(system, prompt, schema)
+        kind = "openai" if self.provider == "gemini" else self.provider  # same wire protocol
+        return getattr(self, f"_ask_{kind}")(system, prompt, schema)
 
     def _ask_ollama(self, system: str, prompt: str, schema: dict) -> dict:
         opts = {"num_ctx": self.num_ctx}

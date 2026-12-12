@@ -504,7 +504,8 @@ def cmd_doctor(a, cfg) -> int:
           + f"; {len(cfg['ignore'])} ignore entr{'y' if len(cfg['ignore']) == 1 else 'ies'}")
     prov = cfg.get("fix_provider") or "ollama"
     key_env = cfg.get("fix_api_key_env") or {"openai": "OPENAI_API_KEY",
-                                             "anthropic": "ANTHROPIC_API_KEY"}.get(prov, "")
+                                             "anthropic": "ANTHROPIC_API_KEY",
+                                             "gemini": "GEMINI_API_KEY"}.get(prov, "")
     print(f"repair:  provider {prov}, model {cfg.get('fix_model') or ('first installed of ' + ', '.join(cfg['fix_models']) if prov == 'ollama' else 'provider default')}"
           + (f", key ${key_env} {'set' if os.environ.get(key_env) else 'NOT set'}" if key_env else "")
           + "  (test it: redredoak.py model-check)")
@@ -514,11 +515,11 @@ def cmd_doctor(a, cfg) -> int:
 def _model_parser() -> argparse.ArgumentParser:
     mp = argparse.ArgumentParser(add_help=False)
     g = mp.add_argument_group("repair model (local or cloud)")
-    g.add_argument("--provider", choices=["ollama", "openai", "anthropic"],
+    g.add_argument("--provider", choices=["ollama", "openai", "anthropic", "gemini"],
                    help="ollama (local, default) | openai (any OpenAI-compatible API, local or "
-                        "cloud) | anthropic")
+                        "cloud) | anthropic | gemini (Google, key $GEMINI_API_KEY)")
     g.add_argument("--model", help="model name/id (ollama default: first installed of fix_models; "
-                                   "anthropic default: claude-opus-5-5; openai: required)")
+                                   "anthropic default: claude-opus-5-5; gemini default: gemini-3.5-flash-lite; openai: required)")
     g.add_argument("--base-url", help="API endpoint, e.g. http://127.0.0.1:11434, "
                    "https://api.openai.com/v1, http://localhost:1234/v1, https://openrouter.ai/api/v1")
     g.add_argument("--api-key", help="API key (prefer --api-key-env: a key typed on the command "
