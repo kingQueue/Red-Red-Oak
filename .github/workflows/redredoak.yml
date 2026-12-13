@@ -54,7 +54,7 @@ on:
         default: gemini-3.5-flash-lite
       attempts:
         type: number
-        default: 2
+        default: 4
       redredoak_ref:
         description: Red Red Oak branch, tag or commit to run (keep it the same as the @ref you call)
         type: string

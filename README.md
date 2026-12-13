@@ -52,7 +52,7 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 | `config` | `.redredoak.json` if present | policy file: `fail_on`, ignore list, ... ([Policy](#policy-redredoakconfigjson)) |
 | `fail-on` | policy (`HIGH`) | lowest blocking severity |
 | `ai-api-key`, `ai-provider`, `ai-model`, `ai-base-url` | none, `gemini` | repair model; `openai` covers any OpenAI-compatible API, also `anthropic` |
-| `attempts`, `smoke-cmd`, `runtime-check` | `2`, none, `true` | repair limits and the "still starts" check |
+| `attempts`, `smoke-cmd`, `runtime-check` | `4`, none, `true` | repair limits and the "still starts" check |
 | `allow-code-edits` | `false` | let the model also edit app source files, for fixes that need a code change (e.g. an import the patched library removed) |
 | `fail-on-blocked`, `job-summary` | `true`, `true` | |
 
@@ -454,7 +454,7 @@ is Trivy, not a model, so it costs only compute: GitHub-hosted runners are free 
 repositories (private repositories use the plan's included minutes). Gemini is only called
 when an image is blocked and the rule-based fixes could not clear it, which is free. A repair prompt is about 6k input tokens plus about 3k output tokens
 per attempt, roughly $0.01 per attempt on Flash-Lite ($0.30 / $2.50 per million tokens) or
-$0.02-0.03 on Flash, so even 3 attempts stay well under $0.26. Check current Gemini prices
+$0.02-0.03 on Flash, so even the default 4 attempts stay well under $0.26. Check current Gemini prices
 before relying on these numbers.
 
 What you give up by turning GCP scanning off: GCP keeps re-checking pushed images against new

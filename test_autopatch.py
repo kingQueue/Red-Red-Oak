@@ -113,6 +113,22 @@ class Dockerfile(unittest.TestCase):
             if line.startswith("RUN pip install"):
                 self.assertNotRegex(line, r'\s[a-z]+>=')  # every >= sits inside quotes
 
+    def test_setuptools_vendored_upgrades_setuptools_not_the_package(self):
+        analysis = {"os": {"family": "debian"}, "causes": [
+            C("jaraco.context", "5.3.0", "6.1.0", "setuptools-vendored", origin="base"),
+            C("wheel", "0.45.1", "0.46.2", "setuptools-vendored", origin="base")]}
+        files = {"Dockerfile": "FROM python:3.11-slim-bookworm\nRUN pip install -r r.txt\n"}
+        changed, notes, _ = autopatch.plan(analysis, files, "Dockerfile", True, stages(files["Dockerfile"]))
+        df = changed["Dockerfile"]
+        self.assertIn('RUN pip install --no-cache-dir --upgrade "setuptools"', df)
+        self.assertNotIn("wheel>=", df)  # the top-level wheel is not the vulnerable copy
+        self.assertNotIn("jaraco", df)
+        self.assertTrue(any("re-vendors fixed jaraco.context, wheel" in n for n in notes))
+        # with a real setuptools floor too, the floor wins
+        analysis["causes"].append(C("setuptools", "79.0.1", "83.0.0", "base-lang", origin="base"))
+        changed, _, _ = autopatch.plan(analysis, files, "Dockerfile", True, stages(files["Dockerfile"]))
+        self.assertIn('"setuptools>=83.0.0"', changed["Dockerfile"])
+
     def test_pip_kept_when_policy_says_so(self):
         changed, _, _ = self.demo_plan(remove_pip=False)
         self.assertNotIn("pip uninstall", changed["Dockerfile"])
@@ -150,6 +166,31 @@ class Dockerfile(unittest.TestCase):
         self.assertTrue(any("end of life" in x for x in left))
         self.assertTrue(any("lodash" in x for x in left))
         self.assertTrue(any("no fixed version" in x for x in left))
+
+
+class QuoteSpecs(unittest.TestCase):
+    def test_gemini_line_from_the_eval(self):
+        text = ("RUN pip install --no-cache-dir --upgrade pip>=26.2.0 setuptools>=83.0.0 "
+                "wheel>=0.46.2 'jaraco.context>=6.1.0'\n")
+        out, fixed = autopatch.quote_pip_specs(text)
+        self.assertEqual(out, "RUN pip install --no-cache-dir --upgrade 'pip>=26.2.0' "
+                              "'setuptools>=83.0.0' 'wheel>=0.46.2' 'jaraco.context>=6.1.0'\n")
+        self.assertEqual(fixed, ["pip>=26.2.0", "setuptools>=83.0.0", "wheel>=0.46.2"])
+
+    def test_continuations_ranges_extras(self):
+        text = ("RUN apt-get update && \\\n    pip install \\\n      urllib3>=2.8.0 \\\n"
+                "      'requests<3' d>=1,<2 e[x]>=1.0 && \\\n    ls > files.txt\n")
+        out, fixed = autopatch.quote_pip_specs(text)
+        self.assertEqual(fixed, ["urllib3>=2.8.0", "d>=1,<2", "e[x]>=1.0"])
+        self.assertIn("ls > files.txt", out)
+
+    def test_redirects_and_other_commands_untouched(self):
+        for text in ("RUN python -m pip install 'a>=1' 2>&1 >/dev/null\n",
+                     "RUN echo x>1.0\nRUN pip install ok==1 -r requirements.txt\n",
+                     'RUN pip install "a>=1" && echo done>out.txt\n',
+                     "COPY a>=1 /x\n"):
+            out, fixed = autopatch.quote_pip_specs(text)
+            self.assertEqual((out, fixed), (text, []), text)
 
 
 class Conflicts(unittest.TestCase):
