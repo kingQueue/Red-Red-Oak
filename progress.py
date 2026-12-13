@@ -22,8 +22,9 @@ STAGES = {
     "build":     ("building the image from the Dockerfile", 10, 20, 90),
     "scan":      ("scanning the image (Trivy; no AI)", 20, 40, 20),
     "report":    ("root-cause analysis (deterministic; no AI)", 40, 48, 15),
-    "model":     ("preparing the repair model and runtime check", 48, 52, 12),
-    "repair":    ("repairing", 52, 96, 0),
+    "model":     ("preparing the repair: runtime check and backups", 48, 52, 12),
+    "rules":     ("rule-based fixes (no AI)", 52, 66, 100),
+    "repair":    ("repairing with the model", 66, 96, 0),
     "finish":    ("writing the summary", 96, 100, 2),
 }
 ORDER = list(STAGES)

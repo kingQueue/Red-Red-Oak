@@ -59,6 +59,7 @@ DEFAULTS: dict = {
     "fix_max_attempts": 4,
     "fix_build_timeout_sec": 1800,
     "fix_remove_pip_at_runtime": True,
+    "fix_rules": True,                   # try rule-based fixes (no AI) before asking a model
     "fix_smoke": True,                   # rebuilt image must still run before it is accepted
     "fix_smoke_seconds": 8,
     "fix_smoke_cmd": "",                 # command that must exit 0 in the rebuilt image
@@ -569,6 +570,73 @@ def cmd_report(a, cfg) -> int:
     return 0 if r["passed"] else 1
 
 
+CI_TEMPLATE = """# Red Red Oak: scan every Docker image in this repository, with approval gates.
+# Added by `redredoak.py ci-init`. Runs only when the repository has a Dockerfile.
+# Setup: Settings > Environments > `redredoak-fix` and `redredoak-push`, each with you as a
+# required reviewer. Optional: GEMINI_API_KEY secret on redredoak-fix (AI for what the rules
+# can't fix), REGISTRY_IMAGE variable + GCP_WORKLOAD_IDENTITY_PROVIDER / GCP_SERVICE_ACCOUNT
+# secrets to push. Docs: https://github.com/kingQueue/Red-Red-Oak#cicd-github-actions
+name: redredoak
+
+on:
+  push:
+    branches: [{branches}]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # the fix job pushes a redredoak/fix-* branch
+  actions: read     # approval jobs check their environment has required reviewers
+  id-token: write   # keyless Google Cloud auth for the push
+
+concurrency:
+  group: redredoak-${{{{ github.ref }}}}
+  cancel-in-progress: false
+
+jobs:
+  redredoak:
+    uses: kingQueue/Red-Red-Oak/.github/workflows/redredoak.yml@{ref}
+{with_block}    secrets: inherit
+"""
+
+
+def cmd_ci_init(a, cfg) -> int:
+    """Write .github/workflows/redredoak.yml into another repository."""
+    import ci_detect
+    root = Path(a.repo).resolve()
+    if not root.is_dir():
+        raise ScanError(f"not a folder: {root}")
+    target = root / ".github" / "workflows" / "redredoak.yml"
+    if target.exists() and not a.force:
+        raise ScanError(f"{target} already exists (pass --force to replace it)")
+    found = ci_detect._list(a.dockerfiles) or ci_detect.find(root, ci_detect._list(ci_detect.DEFAULT_EXCLUDE))
+    with_lines = [f"      redredoak_ref: {a.ref}"] if a.ref != "prod" else []
+    if a.dockerfiles:
+        with_lines.append(f"      dockerfiles: {', '.join(ci_detect._list(a.dockerfiles))}")
+    if a.push_branches != "prod":
+        with_lines.append(f"      push_branches: {a.push_branches}")
+    with_block = ("    with:\n" + "\n".join(with_lines) + "\n") if with_lines else ""
+    text = CI_TEMPLATE.format(branches=", ".join(ci_detect._list(a.branches)), ref=a.ref,
+                              with_block=with_block)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8", newline="\n")
+    print(f"wrote {target}")
+    if found:
+        imgs = ci_detect.plan(found, "", "<sha>", root.name, "", [])
+        print("images it will scan:")
+        for i in imgs:
+            print(f"  {i['dockerfile']}  ->  {i['image']}")
+    else:
+        print("no Dockerfile found yet: the workflow will skip cleanly until you add one")
+    print("""
+next, on github.com in that repository:
+  1. Settings > Environments > New environment `redredoak-fix`: tick Required reviewers, add yourself
+  2. the same for `redredoak-push`
+  3. optional: on redredoak-fix add the secret GEMINI_API_KEY (without it only the rule-based fixes run)
+  4. optional, to push: variable REGISTRY_IMAGE and secrets GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT
+then commit and push the workflow file.""")
+    return 0
+
+
 def cmd_model_check(a, cfg) -> int:
     import llm
     apply_model_args(a, cfg)
@@ -664,7 +732,7 @@ def main(argv: list[str] | None = None) -> int:
     rp.set_defaults(fn=cmd_report)
 
     f = sub.add_parser("fix", parents=[model_args],
-                       help="root-cause report, then repair with a model, rebuild, rescan, verify")
+                       help="root-cause report, then repair (rules first, then a model), rebuild, rescan, verify")
     f.add_argument("image")
     f.add_argument("-f", "--dockerfile", default="Dockerfile")
     f.add_argument("--context", help="build context (default: the Dockerfile's folder)")
@@ -675,6 +743,10 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--smoke-cmd", help="command that must exit 0 inside the rebuilt image "
                    "(default: the image's own CMD must keep running)")
     f.add_argument("--no-smoke", action="store_true", help="skip the runtime check")
+    f.add_argument("--rules-only", "--no-ai", dest="rules_only", action="store_true",
+                   help="only the rule-based fixes (no AI): no model is contacted")
+    f.add_argument("--no-rules", action="store_true",
+                   help="skip the rule-based fixes and go straight to the model")
     f.add_argument("--no-retag", action="store_true",
                    help="leave the verified image as the candidate tag only")
     f.set_defaults(fn=lambda a, cfg: __import__("fixer").cmd_fix(a, cfg))
@@ -695,6 +767,10 @@ def main(argv: list[str] | None = None) -> int:
     rn.add_argument("--attempts", type=int, help="max repair attempts (default: fix_max_attempts)")
     rn.add_argument("--smoke-cmd", help="command that must exit 0 inside the rebuilt image")
     rn.add_argument("--no-smoke", action="store_true", help="skip the runtime check")
+    rn.add_argument("--rules-only", "--no-ai", dest="rules_only", action="store_true",
+                   help="only the rule-based fixes (no AI): no model is contacted")
+    rn.add_argument("--no-rules", action="store_true",
+                   help="skip the rule-based fixes and go straight to the model")
     rn.add_argument("--no-retag", action="store_true",
                     help="leave the verified image as the candidate tag only")
     rn.add_argument("--no-progress", action="store_true", help="no status bar or stage lines")
@@ -703,6 +779,18 @@ def main(argv: list[str] | None = None) -> int:
     mc = sub.add_parser("model-check", parents=[model_args],
                         help="send a tiny request to the configured repair model")
     mc.set_defaults(fn=cmd_model_check)
+
+    ci = sub.add_parser("ci-init", help="add the GitHub Actions workflow to another repository")
+    ci.add_argument("repo", nargs="?", default=".", help="path to the repository (default: here)")
+    ci.add_argument("--branches", default="develop, main, prod",
+                    help="branches whose pushes run it (default: develop, main, prod)")
+    ci.add_argument("--push-branches", default="prod",
+                    help="branches where the push approval is offered (default: prod)")
+    ci.add_argument("--dockerfiles", default="",
+                    help="comma list of Dockerfiles (default: found automatically on every run)")
+    ci.add_argument("--ref", default="prod", help="Red Red Oak ref to use (default: prod)")
+    ci.add_argument("--force", action="store_true", help="replace an existing workflow file")
+    ci.set_defaults(fn=cmd_ci_init)
 
     sub.add_parser("db-update", help="download the vulnerability databases").set_defaults(fn=cmd_db_update)
     sub.add_parser("doctor", help="check Docker, the engine and the config").set_defaults(fn=cmd_doctor)

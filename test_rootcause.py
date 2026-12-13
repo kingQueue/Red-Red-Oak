@@ -286,7 +286,7 @@ class RepairOrder(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             (d / "Dockerfile").write_text("FROM debian:12.0\n")
-            cfg = {**redredoak.DEFAULTS, "reports_dir": str(d / "r")}
+            cfg = {**redredoak.DEFAULTS, "reports_dir": str(d / "r"), "fix_rules": False}
             base = {"passed": False, "image": "app:1", "image_id": "x", "policy": "p",
                     "blocking": [finding("CVE-1", "openssl", "3.0.11", "3.0.13", "")],
                     "eol_block": False, "os": {"family": "debian", "version": "12.0"}}

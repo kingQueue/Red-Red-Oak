@@ -31,8 +31,10 @@ scanning. Images are scanned on your machine **before** they are pushed.
 
 **The scan and the root-cause report are not AI.** They are scripts over known vulnerability
 sources (Trivy's databases: NVD, GitHub advisories, distro security trackers) and the image's
-own metadata, so the same image gives the same result every time. A model is only used by
-`fix`, after the report has been printed, to propose edits; the scanner then verifies them.
+own metadata, so the same image gives the same result every time. **Most repairs are not AI
+either:** `fix` first applies rule-based edits worked out from the report (raise pins, add the
+distro upgrade step, newest base patch tag, ...). A model is only asked about what the rules
+leave, and the scanner verifies every edit, from rules or model.
 
 ## Requirements
 
@@ -56,6 +58,7 @@ python redredoak.py rescan --days 30            # re-scan recent images with tod
 python redredoak.py db-update                   # pre-download the vulnerability DBs
 python redredoak.py report myapp:dev -f Dockerfile   # root-cause report (no AI)
 python redredoak.py model-check --provider anthropic # test a repair model/API key
+python redredoak.py ci-init path\to\app-repo     # add the GitHub Actions workflow to another repo
 .\scan-push.ps1 REGISTRY/app:1.2.3             # scan, then push only if it passes
 ```
 
@@ -77,7 +80,7 @@ python redredoak.py run myapp:dev -f path\to\Dockerfile [--build] [--skip-db-upd
 terminal with the stage name, stage number, percent complete and elapsed time:
 
 ```
- /  44% [#############-----------------] stage 5/8  00:41  root-cause analysis (deterministic; no AI)
+ /  44% [#############-----------------] stage 5/9  00:41  root-cause analysis (deterministic; no AI)
 ```
 
 | Stage | % | What happens |
@@ -87,15 +90,16 @@ terminal with the stage name, stage number, percent complete and elapsed time:
 | 3 build | 10-20 | build the image from the Dockerfile, only with `--build` or if it is not in the local engine |
 | 4 scan | 20-40 | Trivy scan and policy check (no AI) |
 | 5 report | 40-48 | root-cause report, printed and saved (no AI) |
-| 6 model | 48-52 | connect the repair model, check the original image runs |
-| 7 repair | 52-96 | each attempt: ask the model, build the candidate, runtime check, rescan |
-| 8 finish | 96-100 | summary, diff, retag if verified |
+| 6 model | 48-52 | check the original image runs, back up the files |
+| 7 rules | 52-66 | rule-based fixes (no AI): edit, build, runtime check, rescan |
+| 8 repair | 66-96 | only if findings remain: each attempt asks the model, builds, checks, rescans |
+| 9 finish | 96-100 | summary, diff, retag if verified |
 
 Inside long stages (scan, model reply, build) the percent moves on an estimate of the
 stage's usual length, so it never stands still, but it never passes the stage's share until
 the step really finishes. An image that already passes stops after stage 4 at 100%.
 `--report-only` stops after stage 5. When the output is not a terminal (pipe, CI log) the bar
-is replaced by one `[ 20%] stage 4/8: ...` line per stage; `--no-progress` turns both off.
+is replaced by one `[ 20%] stage 4/9: ...` line per stage; `--no-progress` turns both off.
 The last thing `run` (and `fix`) prints is a **VULNERABILITIES STILL LEFT** summary: every
 finding that still blocks the policy, grouped by package (worst first), with the version that
 clears them all, why the package is there and how to fix it (from the root-cause report), and per
@@ -134,21 +138,38 @@ short version of it when it blocks a push.
 ## Auto-repair (`fix`)
 
 ```powershell
-python redredoak.py fix myapp:dev -f path\to\Dockerfile [--context DIR] [--attempts N] [--report-only]
+python redredoak.py fix myapp:dev -f path\to\Dockerfile [--context DIR] [--attempts N] [--report-only] [--rules-only | --no-rules]
 ```
 
-A model repairs the image, and the scanner proves the repair worked:
+Rules first, then a model for what is left, and the scanner proves every repair worked:
 
 1. Scan the image (Trivy, no AI) and collect the blocking findings.
 2. Print and save the root-cause report (no AI). `--report-only` stops here.
-3. Give the model the root-cause analysis, the Dockerfile, the dependency manifests in the build context
+3. **Rule-based fixes (no AI, `autopatch.py`).** The report already knows, per package, where
+   it came from and the lowest version that fixes it, so these edits are mechanical:
+
+   | Finding | Edit |
+   |---|---|
+   | pinned dependency in `requirements*.txt` / `constraints*.txt` / `package.json` | raise the pin to the fixed version, keeping its style (`==`, `>=`, `^`, `~`) |
+   | transitive Python package | add `pkg>=fixed` to the requirements file |
+   | OS packages with a fix | add the distro's upgrade step (`apt-get upgrade`, `apk upgrade`, `dnf upgrade`) after FROM in the final stage |
+   | exact base tag such as `python:3.11.4-slim` | float it to `python:3.11-slim`, the newest patch of the same release |
+   | setuptools / wheel / pip shipped by the base image | `RUN pip install --upgrade "setuptools>=X" ...` |
+   | copies vendored inside pip | `RUN python -m pip uninstall -y pip` after the last pip install (policy `fix_remove_pip_at_runtime`) |
+
+   The candidate is built, run and rescanned like any other edit. If it fails it is undone and
+   the model is told what was tried. Left for the model (or you): an end-of-life OS, version
+   ranges and caps (`>=1,<2`, `<2.30`), other ecosystems, and pins that conflict. When the
+   rules clear everything, no model is contacted at all. `--rules-only` (alias `--no-ai`)
+   never contacts a model; `--no-rules` (or `"fix_rules": false`) skips this step.
+4. If findings remain, give the model the root-cause analysis, the Dockerfile, the dependency manifests in the build context
    (requirements.txt, package.json, go.mod, pom.xml, …), the OS and its end-of-life status,
    the image's layer history, and the findings grouped by package with their fixed versions.
-4. Apply its edits. It may only change the files it was given, inside the build context.
-5. `docker build --pull` to a candidate tag and check that it still runs (see Runtime check),
+5. Apply its edits. It may only change the files it was given, inside the build context.
+6. `docker build --pull` to a candidate tag and check that it still runs (see Runtime check),
    then rescan it and compare against the original: which CVEs are gone, which are still
    there, and which are new.
-6. If the candidate passes, retag it as the original image and keep the edits. If it made
+7. If the candidate passes, retag it as the original image and keep the edits. If it made
    progress, keep the edits and loop with what's left. If the build failed or nothing got
    better, undo that attempt and give the model the error as feedback.
 
@@ -253,8 +274,9 @@ Branches: `develop` (integration) -> pull request -> `main` -> **promote main to
 | Workflow | When | What |
 |---|---|---|
 | `ci.yml` | push / PR to develop, main, prod | unit tests, then builds the vulnerable demo and checks the gate blocks it |
-| `pipeline.yml` | push to develop or prod | runs the approval gate on the demo image (copy it into app repos) |
-| `scan-gate.yml` | called by `pipeline.yml` or your app repos | the approval gate below |
+| `pipeline.yml` | push to develop or prod | runs the approval gate on this repo's demo image |
+| `redredoak.yml` | called by your app repos | finds the Dockerfiles, then the gate once per image ([below](#use-it-in-your-other-repositories)) |
+| `scan-gate.yml` | called by `redredoak.yml` or `pipeline.yml` | the approval gate below |
 | `promote.yml` | manual | fast-forwards `prod` to `main` once CI on main's head is green |
 
 ### The approval gate
@@ -264,12 +286,13 @@ Branches: `develop` (integration) -> pull request -> `main` -> **promote main to
 2. Then the run waits for you under **Review deployments**:
    - clean image -> approve **`redredoak-push`** to push the exact image that was scanned
      (only on `prod`, only when a registry is configured);
-   - blocked image -> approve **`redredoak-fix`** to have Gemini propose edits, rebuild,
-     rescan and verify. A new report appears, the changed files go to a `redredoak/fix-<branch>-<run>`
+   - blocked image -> approve **`redredoak-fix`**: rule-based fixes (no AI) run first, then
+     Gemini only for what they leave; every edit is rebuilt, rescanned and verified. A new report appears, the changed files go to a `redredoak/fix-<branch>-<run>`
      branch for a pull request, and if the rescan is clean you get a second **`redredoak-push`**
      approval for the fixed image. Reject (or ignore) to stop: nothing is pushed.
 
-Gemini is only called inside the approved `redredoak-fix` job. Each approval job first checks
+Gemini is only called inside the approved `redredoak-fix` job, and only when the rules did
+not clear everything. Without a `GEMINI_API_KEY` the job runs the rules only (with a warning). Each approval job first checks
 that its environment really requires a reviewer and fails if not, so a missing setting can't turn
 an approval into an automatic run.
 
@@ -278,7 +301,7 @@ an approval into an automatic run.
 1. **Environments** -> New environment `redredoak-fix` -> tick *Required reviewers* and add
    yourself. Do the same for `redredoak-push`. (Optionally limit `redredoak-push` to the `prod`
    branch under *Deployment branches and tags*.)
-2. **The Gemini key** (get one at Google AI Studio): Environments -> `redredoak-fix` ->
+2. **The Gemini key** (optional; get one at Google AI Studio): Environments -> `redredoak-fix` ->
    *Environment secrets* -> Add secret, name `GEMINI_API_KEY`. As an environment secret only the
    approved fix job can read it. (A repository secret with the same name under *Secrets and
    variables -> Actions* also works, but every workflow in the repo could read it.)
@@ -291,26 +314,46 @@ For local runs the key is an environment variable on your PC, never a file in th
 `[Environment]::SetEnvironmentVariable("GEMINI_API_KEY", "<key>", "User")`, then open a new
 terminal and use `--provider gemini`.
 
-In an app repository:
+### Use it in your other repositories
 
-```yaml
-permissions: { contents: write, actions: read, id-token: write }
-jobs:
-  image:
-    uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@prod
-    with:
-      image: us-central1-docker.pkg.dev/PROJECT/REPO/app:${{ github.sha }}
-      allow_push: ${{ github.ref == 'refs/heads/prod' }}
-    secrets: inherit
+Nothing to host: the workflows live in this repository and your app repositories call them.
+From the app repository's folder:
+
+```powershell
+python F:\claude_outputs\Red-Red-Oak\redredoak.py ci-init .
 ```
-(The app repository needs its own `redredoak-fix` / `redredoak-push` environments and key.)
+
+That writes `.github/workflows/redredoak.yml` (about 25 lines), lists the images it will scan,
+and prints the setup steps. Commit and push it. On every push to `develop`, `main` or `prod`:
+
+1. **detect** finds the repository's Dockerfiles (`Dockerfile`, `Containerfile`,
+   `Dockerfile.*`, `*.Dockerfile`), skipping `examples/`, tests, fixtures, `node_modules/` and
+   `vendor/`. **No Dockerfile: the run ends green with "nothing to scan"** and nothing else
+   starts, so the file is safe to add to every repository, even before it has an image.
+2. **gate** runs once per Dockerfile, in parallel: build, scan, report, then your approvals as
+   above. With several Dockerfiles each image gets its own name (`app`, `app-services-api`,
+   ...), its own artifacts and its own fix branch.
+
+Each app repository needs its own `redredoak-fix` and `redredoak-push` environments with a
+required reviewer (step 1 above). The Gemini key and the registry settings are optional. Without
+`REGISTRY_IMAGE` the images are named after the repository and are never pushed.
+
+`ci-init` options: `--branches "main, prod"` (pushes that trigger it), `--push-branches prod`
+(where the push approval is offered), `--dockerfiles "api/Dockerfile, worker/Dockerfile"` (fixed
+list instead of detection), `--ref` (Red Red Oak version, default `prod`), `--force` (replace the
+file). Inputs that `ci-init` doesn't set (`exclude`, `context`, `image`, `gemini_model`,
+`attempts`) can be added under `with:` in the generated file.
+
+Updates reach every app repository when you promote `main` to `prod`: they call `@prod`, and
+`redredoak.yml` always calls `scan-gate.yml@prod`. Pin `--ref` to a tag if you want an app to stay
+on a fixed version.
 
 ### Cost compared with GCP scanning
 
 GCP Artifact Analysis charges $0.26 for each new image digest it scans. Here the scan itself
 is Trivy, not a model, so it costs only compute: GitHub-hosted runners are free for public
 repositories (private repositories use the plan's included minutes). Gemini is only called
-when an image is blocked. A repair prompt is about 6k input tokens plus about 3k output tokens
+when an image is blocked and the rule-based fixes could not clear it, which is free. A repair prompt is about 6k input tokens plus about 3k output tokens
 per attempt, roughly $0.01 per attempt on Flash-Lite ($0.30 / $2.50 per million tokens) or
 $0.02-0.03 on Flash, so even 3 attempts stay well under $0.26. Check current Gemini prices
 before relying on these numbers.
@@ -336,5 +379,7 @@ python test_redredoak.py
 python test_fixer.py
 python test_rootcause.py
 python test_progress.py
+python test_autopatch.py
+python test_ci.py
 ```
 All offline: no Docker, model or network needed.

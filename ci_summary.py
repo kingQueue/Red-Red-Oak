@@ -42,8 +42,21 @@ def diff_block(log: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def fixed_by(log: str) -> str:
+    """'rules (no AI)', 'rules + model <name>' or 'model <name>', from the fix summary line."""
+    m = re.search(r"^Rule-based fixes \(no AI\): (.*)$", log, re.M)
+    if not m:
+        return ""
+    text = m.group(1).strip()
+    if "; then model " in text:
+        res, model = text.split("; then model ", 1)
+        return (f"model {model} (rules: {res})" if res.startswith(("reverted", "nothing"))
+                else f"rules (no AI), then model {model}")
+    return f"rules only, no AI ({text})"
+
+
 def render(mode: str, log: str, rc: int, image: str, push_allowed: bool, branch: str = "") -> str:
-    out = [f"## Red Red Oak {'scan' if mode == 'scan' else 'Gemini fix + rescan'}: `{image}`", ""]
+    out = [f"## Red Red Oak {'scan' if mode == 'scan' else 'fix + rescan'}: `{image}`", ""]
     if rc == 0:
         status = "PASS: meets the vulnerability policy" if mode == "scan" else \
                  "FIXED: every blocking finding is verified gone after the rescan"
@@ -57,9 +70,12 @@ def render(mode: str, log: str, rc: int, image: str, push_allowed: bool, branch:
     if h:
         out += [f"`{h}`", ""]
     if mode == "fix":
+        who = fixed_by(log)
+        if who:
+            out += [f"Fixed by: {who}", ""]
         d = diff_block(log)
         if d:
-            out += ["### Changes Gemini made (verified by rebuild + rescan)", "", "```diff", d, "```", ""]
+            out += ["### Changes made (verified by rebuild + rescan)", "", "```diff", d, "```", ""]
             if branch:
                 out += [f"The changed files were pushed to branch `{branch}`. Open a pull request "
                         "from it to keep them.", ""]
@@ -73,8 +89,9 @@ def render(mode: str, log: str, rc: int, image: str, push_allowed: bool, branch:
                    "- Pushing is off for this branch (it only runs on `prod` with a registry set).")
     elif mode == "scan" and rc == 1:
         out += ["- **Fix and rescan:** approve the `redredoak-fix` environment in *Review "
-                "deployments* above. Gemini proposes edits, the image is rebuilt and rescanned, "
-                "and you get a new report. Nothing is sent to Gemini unless you approve.",
+                "deployments* above. Rule-based fixes (no AI) run first; Gemini is asked only about what "
+                "they leave, and only if `GEMINI_API_KEY` is set. The image is rebuilt and "
+                "rescanned and you get a new report. Nothing is sent to Gemini unless you approve.",
                 "- **Leave it:** reject the deployment. The image is not pushed."]
     elif mode == "fix" and rc == 0:
         out.append("- **Push the fixed image:** approve `redredoak-push` in *Review deployments*."

@@ -26,6 +26,8 @@ jobs:
           python test_fixer.py
           python test_rootcause.py
           python test_progress.py
+          python test_autopatch.py
+          python test_ci.py
 
   scan-demo:
     needs: tests

@@ -4,8 +4,9 @@
 #                           the run summary. The image is saved as an artifact.
 #   push       (approval: redredoak-push)  only when the scan passed and pushing is allowed:
 #                           pushes the exact image that was scanned.
-#   fix        (approval: redredoak-fix)   only when the scan is blocked: Gemini proposes edits,
-#                           the image is rebuilt and rescanned, a new report is written, and the
+#   fix        (approval: redredoak-fix)   only when the scan is blocked: rule-based fixes
+#                           (no AI) first, then Gemini for what is left (only if GEMINI_API_KEY is
+#                           set); the image is rebuilt and rescanned, a new report is written, and the
 #                           changed files go to a branch redredoak/fix-<branch>-<run>. Gemini is never
 #                           called unless you approve this job.
 #   push-fixed (approval: redredoak-push)  only when the fix verified clean: pushes the fixed image.
@@ -14,7 +15,8 @@
 # Every gated job first checks its environment really has required reviewers and fails if not,
 # so a missing setting can never turn an approval into an automatic run.
 #
-# Call it from a repository:
+# Most repositories should call redredoak.yml instead: it finds the Dockerfiles itself, skips
+# cleanly when there are none, and calls this gate once per image. To call the gate directly:
 #   jobs:
 #     image:
 #       uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@prod
@@ -53,6 +55,10 @@ on:
         description: Red Red Oak branch, tag or commit to run
         type: string
         default: prod
+      artifact_suffix:
+        description: appended to artifact and fix-branch names, so several images can run in one workflow
+        type: string
+        default: ""
     secrets:
       GEMINI_API_KEY:
         required: false
@@ -104,13 +110,13 @@ jobs:
         run: docker save "$IMAGE" | gzip > image.tar.gz
       - uses: actions/upload-artifact@v4
         with:
-          name: redredoak-image
+          name: redredoak-image${{ inputs.artifact_suffix }}
           path: image.tar.gz
           retention-days: 3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: redredoak-scan-reports
+          name: redredoak-scan-reports${{ inputs.artifact_suffix }}
           path: |
             .redredoak/reports/
             scan.log
@@ -138,7 +144,7 @@ jobs:
           rm env.json
       - uses: actions/download-artifact@v4
         with:
-          name: redredoak-image
+          name: redredoak-image${{ inputs.artifact_suffix }}
       - run: gunzip -c image.tar.gz | docker load
       - uses: google-github-actions/auth@v2
         with:
@@ -173,9 +179,13 @@ jobs:
           python3 -c "import json,sys; d=json.load(open('env.json')); sys.exit(0 if any(r.get('type')=='required_reviewers' for r in d.get('protection_rules',[])) else 1)" \
             || { echo "::error::Environment $ENV_NAME has no required reviewers, so this step would run without your approval. Add a reviewer in Settings > Environments > $ENV_NAME, then re-run."; exit 1; }
           rm env.json
-      - name: Check the Gemini key is set
+      - name: Check the Gemini key (optional)
+        id: key
         run: |
-          [ -n "$GEMINI_API_KEY" ] || { echo "::error::GEMINI_API_KEY is not set. Add it under Settings > Secrets and variables > Actions > Repository secrets."; exit 1; }
+          if [ -n "$GEMINI_API_KEY" ]; then echo "mode=ai" >> "$GITHUB_OUTPUT"; else
+            echo "mode=rules" >> "$GITHUB_OUTPUT"
+            echo "::warning::GEMINI_API_KEY is not set, so only the rule-based fixes (no AI) run. Add it as a secret on the redredoak-fix environment to let Gemini handle what the rules can't."
+          fi
       - uses: actions/checkout@v5
       - uses: actions/checkout@v5
         with:
@@ -187,16 +197,18 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          name: redredoak-image
+          name: redredoak-image${{ inputs.artifact_suffix }}
       - run: gunzip -c image.tar.gz | docker load && rm image.tar.gz
-      - name: Gemini fix, rebuild, rescan, verify
+      - name: Fix (rules first, Gemini only for what is left), rebuild, rescan, verify
         id: fix
         run: |
           ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
+          extra=""
+          [ "${{ steps.key.outputs.mode }}" = "rules" ] && extra="--rules-only"
           set +e
           python .redredoak/redredoak.py run "$IMAGE" -f "$DOCKERFILE" --context "$ctx" \
             --provider gemini --model "${{ inputs.gemini_model }}" --attempts ${{ inputs.attempts }} \
-            2>&1 | tee fix.log
+            $extra 2>&1 | tee fix.log
           rc=${PIPESTATUS[0]}
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           echo "RC=$rc" >> "$GITHUB_ENV"
@@ -208,12 +220,12 @@ jobs:
           git status --porcelain -- . ':!.redredoak' ':(exclude,glob)**/.redredoak-backup/**' ':!fix.log' | grep -q . || exit 0
           # name the branch after the branch the scan ran on, e.g. redredoak/fix-develop-123
           src="$(printf '%s' "$SOURCE_REF" | tr -c 'A-Za-z0-9._/-' '-' | sed 's#^/*##; s#/*$##')"
-          b="redredoak/fix-${src:-unknown}-${{ github.run_id }}"
+          b="redredoak/fix-${src:-unknown}${{ inputs.artifact_suffix }}-${{ github.run_id }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$b"
           git add -A -- . ':!.redredoak' ':(exclude,glob)**/.redredoak-backup/**' ':!fix.log'
-          git commit -m "Red Red Oak: Gemini repair for $IMAGE (run ${{ github.run_id }}, exit $RC)"
+          git commit -m "Red Red Oak: repair for $IMAGE (run ${{ github.run_id }}, exit $RC)"
           git push origin "$b"
           echo "name=$b" >> "$GITHUB_OUTPUT"
       - name: Report
@@ -228,13 +240,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: steps.fix.outputs.rc == '0'
         with:
-          name: redredoak-fixed-image
+          name: redredoak-fixed-image${{ inputs.artifact_suffix }}
           path: fixed.tar.gz
           retention-days: 3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: redredoak-fix-reports
+          name: redredoak-fix-reports${{ inputs.artifact_suffix }}
           path: |
             .redredoak/reports/
             fix.log
@@ -262,7 +274,7 @@ jobs:
           rm env.json
       - uses: actions/download-artifact@v4
         with:
-          name: redredoak-fixed-image
+          name: redredoak-fixed-image${{ inputs.artifact_suffix }}
       - run: gunzip -c fixed.tar.gz | docker load
       - uses: google-github-actions/auth@v2
         with:

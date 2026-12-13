@@ -4,7 +4,10 @@ the image is rebuilt and rescanned, and the fix is kept only when the rescan pro
 blocking vulnerabilities are gone.
 
 Before any model is involved, the image is scanned (Trivy, deterministic) and a root-cause
-report is printed and saved (rootcause.py, deterministic). Then the loop (up to fix_max_attempts):
+report is printed and saved (rootcause.py, deterministic). Next, rule-based fixes worked out
+from that report (autopatch.py, no AI) are applied and verified the same way as below; when
+they clear everything no model is contacted. Then, for what is left, the loop (up to
+fix_max_attempts):
   1. give the model the Dockerfile, the dependency manifests in the build context, the
      image's OS and layer history, and the blocking findings grouped by package
   2. apply its edits (only to those files, only inside the build context)
@@ -24,6 +27,7 @@ import re
 import shutil
 from pathlib import Path
 
+import autopatch
 import llm
 import rootcause
 import redredoak
@@ -333,11 +337,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
                 "scan_report": base.get("report", "")}
 
     stage("model")
-    model = pick_model(cfg)
-    log(f"[3/5] repair model: {model.describe() if hasattr(model, 'describe') else model}")
-    if getattr(model, "cloud", False):
-        log("      note: the Dockerfile, dependency manifests and findings are sent to this provider")
-
+    log("[3/5] preparing the repair: runtime check and backups")
     gate = bool(cfg.get("fix_smoke", True))
     smoke_note = ""
     if gate:
@@ -357,6 +357,7 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         except ValueError:
             rel = p.name  # Dockerfile outside the context dir
         allowed.setdefault(rel, p)
+    dockerfile_rel = next(rel for rel, p in allowed.items() if p == dockerfile)
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = context / ".redredoak-backup" / stamp
@@ -365,24 +366,136 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         shutil.copy2(p, backup / rel)
     log(f"      originals backed up to {backup}")
 
-    history = image_history(image)
-    root_cause = rootcause.prompt_summary(analysis)
     remove_pip = bool(cfg.get("fix_remove_pip_at_runtime", True))
     candidate = f"redredoak-fix/{redredoak._slug(image).lower()}:candidate"
     build_timeout = int(cfg.get("fix_build_timeout_sec", 1800))
     current_blocking, current_eol, osi = original_blocking, base.get("eol_block"), base.get("os") or {}
     feedback, attempts, best, idle = "", [], None, 0
 
+    def restore(snapshot):
+        for rel, text in snapshot.items():
+            allowed[rel].write_text(text, encoding="utf-8", newline="\n")
+
+    def verify(rec, step):
+        """Build, runtime-check and rescan the current files. Fills rec; returns
+        (outcome, tail, scan data): outcome is build / smoke (failed) or scanned."""
+        step("build")
+        ok, build_log = docker_build(dockerfile, context, candidate, build_timeout)
+        if not ok:
+            rec.update({"error": "build failed", "build_log_tail": build_log[-1500:]})
+            return "build", build_log, None
+        if gate:
+            step("smoke")
+            ok, smoke_out = smoke(candidate, cfg)
+            if not ok:
+                rec.update({"error": "runtime check failed", "smoke_log_tail": smoke_out})
+                return "smoke", smoke_out, None
+        step("rescan")
+        log("      rescanning the candidate (Trivy; no AI)")
+        res = redredoak.scan(candidate, cfg, use_cache=False, sbom=False)
+        # judge the candidate as the original image (ignore-list globs, etc.)
+        data = json.loads(Path(res["report"]).read_text(encoding="utf-8"))
+        new_findings = data["findings"]
+        new_blocking, _ = redredoak.apply_policy(new_findings, cfg, image)
+        new_eol = bool((data.get("os") or {}).get("eol")) and cfg.get("block_eol_os", True)
+        new_keys, new_block_keys = _keys(new_findings), _keys(new_blocking)
+        fixed = orig_keys - new_keys
+        rec.update({"fixed": len(fixed), "still_present": len(orig_keys & new_block_keys),
+                    "introduced": len(new_block_keys - orig_keys), "blocking": len(new_blocking),
+                    "eol": new_eol, "report": res["report"],
+                    "nonblocking": len(new_findings) - len(new_blocking),
+                    "_blocking": new_blocking, "_os": data.get("os") or {}})
+        log(f"      verified: {len(fixed)}/{len(orig_keys)} original findings gone, "
+            f"{rec['still_present']} still blocking, {rec['introduced']} newly introduced, "
+            f"{len(new_blocking)} blocking in total" + (", OS still end-of-life" if new_eol else ""))
+        return "scanned", "", data
+
+    # ---- rule-based pass: the root-cause report turned into edits, no AI
+    rules = {"enabled": bool(cfg.get("fix_rules", True)), "notes": [], "left": [], "result": "off"}
+    if rules["enabled"]:
+        stage("rules")
+        log("[4/5] rule-based fixes (from the root-cause report; no AI)")
+        snapshot = {rel: p.read_text(encoding="utf-8") for rel, p in allowed.items()}
+        changed, notes, left = autopatch.plan(analysis, snapshot, dockerfile_rel, remove_pip,
+                                              rootcause.parse_dockerfile(dockerfile))
+        rules.update(notes=notes, left=left)
+        for nt in notes:
+            log(f"      rule: {nt}")
+        for lt in left[:8]:
+            log(f"      left for the model: {lt}")
+        if not changed:
+            rules["result"] = "nothing to change"
+            log("      no rule applies")
+        else:
+            for rel, text in changed.items():
+                allowed[rel].write_text(text, encoding="utf-8", newline="\n")
+            rec = {"attempt": 0, "by": "rules", "analysis": "; ".join(notes), "changed": sorted(changed)}
+            log(f"      building candidate {candidate} (changed: {', '.join(sorted(changed))})")
+            for _ in range(3):  # a pip conflict gets the blocking pin loosened, then a rebuild
+                outcome, tail, data = verify(rec, lambda st: stage("rules", detail=progress_label(st)))
+                if outcome != "build":
+                    break
+                current = {rel: p.read_text(encoding="utf-8") for rel, p in allowed.items()}
+                more, more_notes = autopatch.loosen_conflicts(tail, current)
+                if not more:
+                    break
+                for rel, text in more.items():
+                    allowed[rel].write_text(text, encoding="utf-8", newline="\n")
+                for nt in more_notes:
+                    log(f"      rule: {nt}")
+                notes += more_notes
+                rules["notes"] = notes
+                rec.update({"analysis": "; ".join(notes),
+                            "changed": sorted(set(rec["changed"]) | set(more))})
+                rec.pop("error", None)
+                rec.pop("build_log_tail", None)
+                log("      pip dependency conflict: loosened the blocking pin; rebuilding")
+            if outcome != "scanned":
+                restore(snapshot)
+                rules["result"] = f"reverted: {rec['error']}"
+                log(f"      {rec['error']}; rule-based edit reverted")
+                feedback = (f"A rule-based edit was tried first and reverted because {rec['error']} "
+                            f"({'; '.join(notes)}). Output tail:\n" + tail[-1500:])
+            elif not rec["_blocking"] and not rec["eol"]:
+                best, rules["result"] = rec, "fixed everything"
+            elif rec["blocking"] < len(current_blocking) or (current_eol and not rec["eol"]):
+                best, rules["result"] = rec, "partial: kept"
+                current_blocking, current_eol, osi = rec["_blocking"], rec["eol"], rec["_os"] or osi
+                vendored = pip_vendored(candidate)
+                feedback = ("Rule-based edits were already applied, built and verified; they are kept "
+                            f"in the files below ({'; '.join(notes)}). These findings remain. Fix them:")
+            else:
+                restore(snapshot)
+                rules["result"] = "reverted: no improvement"
+                log("      the rule-based edit did not reduce the blocking findings; reverted")
+            attempts.append(rec)
+
+    done = bool(best) and best["blocking"] == 0 and not best["eol"]
+    model = None
+    if done:
+        log("      fixed by the rules alone: no model was contacted")
+        max_attempts = 0
+    elif cfg.get("_rules_only"):
+        log("      rules only (--rules-only): no model is contacted")
+        max_attempts = 0
+    else:
+        model = pick_model(cfg)
+        log(f"      repair model: {model.describe() if hasattr(model, 'describe') else model}")
+        if getattr(model, "cloud", False):
+            log("      note: the Dockerfile, dependency manifests and findings are sent to this provider")
+    history = image_history(image) if max_attempts else ""
+    root_cause = rootcause.prompt_summary(analysis)
+
     for n in range(1, max_attempts + 1):
         stage("repair", attempt=n, of=max_attempts, step="ask")
-        log(f"[4/5] attempt {n}/{max_attempts}: asking the model "
+        log(f"[5/5] attempt {n}/{max_attempts}: asking the model "
             f"({len(current_blocking)} blocking finding(s) left)")
         snapshot = {rel: p.read_text(encoding="utf-8") for rel, p in allowed.items()}
         files = {rel: snapshot[rel] for rel in allowed}
         prompt = build_prompt(image, {**osi, "eol": current_eol}, files,
                               group_findings(current_blocking, vendored), history, feedback,
                               remove_pip, root_cause if n == 1 or not best else "")
-        rec = {"attempt": n}
+        rec = {"attempt": n, "by": "model"}
         try:
             proposal = ask_model(cfg, model, prompt)
             rec["analysis"] = proposal.get("analysis", "")
@@ -406,67 +519,36 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
             feedback = "You returned no changes. The findings above are still present; change something."
             continue
 
-        stage("repair", attempt=n, of=max_attempts, step="build")
         log(f"      building candidate {candidate} (changed: {', '.join(changed)})")
-        ok, build_log = docker_build(dockerfile, context, candidate, build_timeout)
-        if not ok:
-            for rel, text in snapshot.items():
-                allowed[rel].write_text(text, encoding="utf-8", newline="\n")
-            rec["error"] = "build failed"
-            rec["build_log_tail"] = build_log[-1500:]
-            attempts.append(rec)
+        outcome, tail, data = verify(rec, lambda st: stage("repair", attempt=n, of=max_attempts, step=st))
+        attempts.append(rec)
+        if outcome == "build":
+            restore(snapshot)
             feedback = ("Your edit was reverted because `docker build` failed. Build output tail:\n"
-                        + build_log[-2000:])
+                        + tail[-2000:])
             log("      build failed; edit reverted")
             continue
+        if outcome == "smoke":
+            restore(snapshot)
+            feedback = ("Your edit was reverted: the image built, but the application no longer "
+                        "starts. Keep dependency versions compatible with each other and with "
+                        "the app's code. Container output:\n" + tail)
+            log("      runtime check failed; edit reverted")
+            continue
 
-        if gate:
-            stage("repair", attempt=n, of=max_attempts, step="smoke")
-            ok, smoke_out = smoke(candidate, cfg)
-            if not ok:
-                for rel, text in snapshot.items():
-                    allowed[rel].write_text(text, encoding="utf-8", newline="\n")
-                rec["error"] = "runtime check failed"
-                rec["smoke_log_tail"] = smoke_out
-                attempts.append(rec)
-                feedback = ("Your edit was reverted: the image built, but the application no longer "
-                            "starts. Keep dependency versions compatible with each other and with "
-                            "the app's code. Container output:\n" + smoke_out)
-                log("      runtime check failed; edit reverted")
-                continue
-
-        stage("repair", attempt=n, of=max_attempts, step="rescan")
-        log("[5/5] rescanning the candidate (Trivy; no AI)")
-        res = redredoak.scan(candidate, cfg, use_cache=False, sbom=False)
-        # judge the candidate as the original image (ignore-list globs, etc.)
-        data = json.loads(Path(res["report"]).read_text(encoding="utf-8"))
-        new_findings = data["findings"]
-        new_blocking, _ = redredoak.apply_policy(new_findings, cfg, image)
-        new_eol = bool((data.get("os") or {}).get("eol")) and cfg.get("block_eol_os", True)
-        new_keys, new_block_keys = _keys(new_findings), _keys(new_blocking)
-        fixed = orig_keys - new_keys
-        rec.update({"fixed": len(fixed), "still_present": len(orig_keys & new_block_keys),
-                    "introduced": len(new_block_keys - orig_keys), "blocking": len(new_blocking),
-                    "eol": new_eol, "report": res["report"],
-                    "nonblocking": len(new_findings) - len(new_blocking)})
-        attempts.append(rec)
-        log(f"      verified: {len(fixed)}/{len(orig_keys)} original findings gone, "
-            f"{rec['still_present']} still blocking, {rec['introduced']} newly introduced, "
-            f"{len(new_blocking)} blocking in total" + (", OS still end-of-life" if new_eol else ""))
-
+        new_blocking, new_eol = rec["_blocking"], rec["eol"]
         if not new_blocking and not new_eol:
             best = rec
             break
         progress = len(new_blocking) < len(current_blocking) or (current_eol and not new_eol)
         if progress:
             best = rec
-            current_blocking, current_eol, osi = new_blocking, new_eol, data.get("os") or osi
+            current_blocking, current_eol, osi = new_blocking, new_eol, rec["_os"] or osi
             vendored = pip_vendored(candidate)  # the next prompt describes the candidate
             feedback = ("Your previous edit built and helped; it is kept. These findings remain. "
                         "Fix them too:")
         else:
-            for rel, text in snapshot.items():
-                allowed[rel].write_text(text, encoding="utf-8", newline="\n")
+            restore(snapshot)
             feedback = ("Your edit built but did not reduce the blocking findings, so it was "
                         "reverted. Try a different approach (e.g. a newer base tag, an explicit "
                         "upgrade step, or removing unneeded packages).")
@@ -480,9 +562,11 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     diff = diff_text(backup, allowed)
     summary = {
         "status": "fixed" if success else ("partial" if best else "failed"),
-        "image": image, "model": str(model), "backup": str(backup),
+        "image": image, "model": str(model) if model else "none (rule-based fixes only)",
+        "backup": str(backup), "rules": rules,
         "rootcause_report": str(rc_path),
-        "original_blocking": len(orig_keys), "attempts": attempts, "diff": diff,
+        "original_blocking": len(orig_keys), "diff": diff,
+        "attempts": [{k: v for k, v in r.items() if not k.startswith("_")} for r in attempts],
         "runtime_check": "on" if gate else ("off: " + smoke_note if smoke_note else "off"),
         "remaining": _remaining(remaining), "causes": _causes(analysis),
         "nonblocking": best["nonblocking"] if best else base.get("total", len(original_blocking)) - len(original_blocking),
@@ -494,6 +578,11 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
     rpath.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     summary["fix_report"] = str(rpath)
     return summary
+
+
+def progress_label(step: str) -> str:
+    return {"build": "building the candidate", "smoke": "runtime check",
+            "rescan": "rescanning the candidate"}.get(step, step)
 
 
 def _remaining(findings: list[dict]) -> list[dict]:
@@ -523,6 +612,11 @@ def fix_options(a, cfg) -> tuple[Path, Path]:
         cfg["fix_smoke_cmd"] = a.smoke_cmd
     if a.no_smoke:
         cfg["fix_smoke"] = False
+    if getattr(a, "no_rules", False):
+        cfg["fix_rules"] = False
+    if getattr(a, "rules_only", False):
+        cfg["_rules_only"] = True
+        cfg["fix_rules"] = True
     return dockerfile, context
 
 
@@ -536,6 +630,10 @@ def print_summary(s: dict, out=print) -> int:
     out({"fixed": "[FIXED] all blocking findings verified gone",
          "partial": "[PARTIAL] some findings fixed; the image still fails the policy",
          "failed": "[FAILED] no attempt improved the image; files restored"}[s["status"]])
+    r = s.get("rules") or {}
+    if r.get("enabled"):
+        out(f"Rule-based fixes (no AI): {r.get('result')}"
+            + ("" if s.get("model", "").startswith("none") else f"; then model {s['model']}"))
     if s.get("runtime_check", "on") != "on":
         out(f"Runtime check {s['runtime_check'][:300]}")
     if s["diff"]:
