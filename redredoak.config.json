@@ -31,5 +31,6 @@
   "fix_smoke": true,
   "fix_smoke_seconds": 8,
   "fix_smoke_cmd": "",
+  "fix_allow_code": false,
   "ignore": []
 }

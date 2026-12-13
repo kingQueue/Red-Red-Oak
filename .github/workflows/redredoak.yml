@@ -18,7 +18,7 @@
 #     id-token: write   # keyless Google Cloud auth for the push
 #   jobs:
 #     redredoak:
-#       uses: kingQueue/Red-Red-Oak/.github/workflows/redredoak.yml@prod
+#       uses: kingQueue/Red-Red-Oak/.github/workflows/redredoak.yml@v1
 #       secrets: inherit   # GEMINI_API_KEY (optional), GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT
 #
 # Then, in that repository: Settings > Environments > create `redredoak-fix` and `redredoak-push`,
@@ -58,7 +58,7 @@ on:
       redredoak_ref:
         description: Red Red Oak branch, tag or commit to run (keep it the same as the @ref you call)
         type: string
-        default: prod
+        default: v1
     secrets:
       GEMINI_API_KEY:
         required: false
@@ -102,7 +102,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.detect.outputs.images) }}
     # A full reference: a local ./ path would be looked up in the calling repository.
-    uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@prod
+    uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@v1
     with:
       image: ${{ matrix.image }}
       dockerfile: ${{ matrix.dockerfile }}

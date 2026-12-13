@@ -61,6 +61,7 @@ DEFAULTS: dict = {
     "fix_remove_pip_at_runtime": True,
     "fix_rules": True,                   # try rule-based fixes (no AI) before asking a model
     "fix_smoke": True,                   # rebuilt image must still run before it is accepted
+    "fix_allow_code": False,             # also let the model edit application source files
     "fix_smoke_seconds": 8,
     "fix_smoke_cmd": "",                 # command that must exit 0 in the rebuilt image
     "ignore": [],                        # [{"id": "CVE-..", "reason": "..", "expires": "YYYY-MM-DD", "image": "glob"}]
@@ -609,7 +610,7 @@ def cmd_ci_init(a, cfg) -> int:
     if target.exists() and not a.force:
         raise ScanError(f"{target} already exists (pass --force to replace it)")
     found = ci_detect._list(a.dockerfiles) or ci_detect.find(root, ci_detect._list(ci_detect.DEFAULT_EXCLUDE))
-    with_lines = [f"      redredoak_ref: {a.ref}"] if a.ref != "prod" else []
+    with_lines = [f"      redredoak_ref: {a.ref}"] if a.ref != "v1" else []
     if a.dockerfiles:
         with_lines.append(f"      dockerfiles: {', '.join(ci_detect._list(a.dockerfiles))}")
     if a.push_branches != "prod":
@@ -747,6 +748,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="only the rule-based fixes (no AI): no model is contacted")
     f.add_argument("--no-rules", action="store_true",
                    help="skip the rule-based fixes and go straight to the model")
+    f.add_argument("--allow-code-edits", action="store_true",
+                   help="also let the model edit application source files (for fixes that "
+                        "need code changes, e.g. an API removed in the patched version)")
     f.add_argument("--no-retag", action="store_true",
                    help="leave the verified image as the candidate tag only")
     f.set_defaults(fn=lambda a, cfg: __import__("fixer").cmd_fix(a, cfg))
@@ -771,6 +775,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="only the rule-based fixes (no AI): no model is contacted")
     rn.add_argument("--no-rules", action="store_true",
                    help="skip the rule-based fixes and go straight to the model")
+    rn.add_argument("--allow-code-edits", action="store_true",
+                   help="also let the model edit application source files (for fixes that "
+                        "need code changes, e.g. an API removed in the patched version)")
     rn.add_argument("--no-retag", action="store_true",
                     help="leave the verified image as the candidate tag only")
     rn.add_argument("--no-progress", action="store_true", help="no status bar or stage lines")
@@ -788,7 +795,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="branches where the push approval is offered (default: prod)")
     ci.add_argument("--dockerfiles", default="",
                     help="comma list of Dockerfiles (default: found automatically on every run)")
-    ci.add_argument("--ref", default="prod", help="Red Red Oak ref to use (default: prod)")
+    ci.add_argument("--ref", default="v1", help="Red Red Oak version to use: a release tag like v1 or v1.2.0, or a branch (default: v1)")
     ci.add_argument("--force", action="store_true", help="replace an existing workflow file")
     ci.set_defaults(fn=cmd_ci_init)
 

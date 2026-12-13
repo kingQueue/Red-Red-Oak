@@ -1,0 +1,221 @@
+name: Red Red Oak Container Scan
+description: >-
+  Scan a Docker image with Trivy, explain where each vulnerability comes from, and optionally
+  repair it: rule-based fixes first, an AI model only for what they can't fix, every edit
+  rebuilt and rescanned. Runs on the runner; no scanning service.
+author: kingQueue
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  mode:
+    description: "scan (scan + root-cause report) or fix (also repair, rebuild, rescan, verify)"
+    default: scan
+  image:
+    description: image to scan. Empty = build `dockerfile` as redredoak-local:<sha>
+    default: ""
+  dockerfile:
+    description: Dockerfile of the image (used to build it and to map findings to lines)
+    default: Dockerfile
+  context:
+    description: build context (empty = the Dockerfile's folder)
+    default: ""
+  build:
+    description: "auto (build when the image isn't on the runner), always, or never"
+    default: auto
+  config:
+    description: >-
+      policy file in your repository (fail_on, ignore list, ...; see the README).
+      Empty = .redredoak.json if it exists, else the defaults (block CRITICAL and HIGH with a fix)
+    default: ""
+  fail-on:
+    description: lowest severity that blocks (CRITICAL, HIGH, MEDIUM, LOW). Empty = the policy's
+    default: ""
+  ai-api-key:
+    description: >-
+      key for the repair model, from a secret (e.g. secrets.GEMINI_API_KEY). Only used in fix mode,
+      and only for what the rule-based fixes leave. Empty = rule-based fixes only, no AI
+    default: ""
+  ai-provider:
+    description: gemini, openai (or any OpenAI-compatible API) or anthropic
+    default: gemini
+  ai-model:
+    description: model id (empty = the provider's default, e.g. gemini-3.5-flash-lite)
+    default: ""
+  ai-base-url:
+    description: API endpoint for openai-compatible providers (empty = the provider's own)
+    default: ""
+  attempts:
+    description: maximum model attempts after the rule-based fixes
+    default: "2"
+  allow-code-edits:
+    description: >-
+      let the model also edit application source files (true/false), for fixes that need a code
+      change, such as an API the patched library removed. Review those diffs closely
+    default: "false"
+  smoke-cmd:
+    description: command that must exit 0 inside the repaired image (empty = its CMD must keep running)
+    default: ""
+  runtime-check:
+    description: run the repaired image to check it still starts (true/false)
+    default: "true"
+  fail-on-blocked:
+    description: fail the step when the image still breaks the policy at the end (true/false)
+    default: "true"
+  job-summary:
+    description: write the report to the job summary (true/false)
+    default: "true"
+
+outputs:
+  status:
+    description: pass, blocked, fixed, not-fixed or error
+    value: ${{ steps.run.outputs.status }}
+  exit-code:
+    description: 0 pass or fixed, 1 still blocked, 2 error
+    value: ${{ steps.run.outputs.rc }}
+  image:
+    description: the image that was scanned (and, after a verified fix, retagged)
+    value: ${{ steps.prep.outputs.image }}
+  changed-files:
+    description: true when fix mode changed the Dockerfile or manifests (commit or open a PR with them)
+    value: ${{ steps.run.outputs.changed }}
+  reports-dir:
+    description: folder with the JSON scan, root-cause and fix reports (upload it as an artifact)
+    value: ${{ steps.prep.outputs.reports }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+
+    - name: Prepare
+      id: prep
+      shell: bash
+      env:
+        IN_IMAGE: ${{ inputs.image }}
+        IN_CONFIG: ${{ inputs.config }}
+        IN_FAIL_ON: ${{ inputs.fail-on }}
+        IN_MODE: ${{ inputs.mode }}
+        IN_BUILD: ${{ inputs.build }}
+      run: |
+        case "$IN_MODE" in scan|fix) ;; *) echo "::error::mode must be scan or fix, got '$IN_MODE'"; exit 2;; esac
+        case "$IN_BUILD" in auto|always|never) ;; *) echo "::error::build must be auto, always or never"; exit 2;; esac
+        image="${IN_IMAGE:-redredoak-local:${GITHUB_SHA}}"
+        reports="$RUNNER_TEMP/redredoak-reports"
+        mkdir -p "$reports"
+        cfg_in="$IN_CONFIG"
+        [ -z "$cfg_in" ] && [ -f .redredoak.json ] && cfg_in=.redredoak.json
+        if [ -n "$cfg_in" ] && [ ! -f "$cfg_in" ]; then echo "::error::config file not found: $cfg_in"; exit 2; fi
+        CFG_IN="$cfg_in" REPORTS="$reports" python3 - <<'PY'
+        import json, os
+        cfg = {}
+        if os.environ["CFG_IN"]:
+            cfg = json.load(open(os.environ["CFG_IN"], encoding="utf-8"))
+        cfg["reports_dir"] = os.environ["REPORTS"]
+        if os.environ.get("IN_FAIL_ON"):
+            cfg["fail_on"] = os.environ["IN_FAIL_ON"]
+        path = os.path.join(os.environ["RUNNER_TEMP"], "redredoak.config.json")
+        json.dump(cfg, open(path, "w", encoding="utf-8"), indent=2)
+        PY
+        {
+          echo "image=$image"
+          echo "reports=$reports"
+        } >> "$GITHUB_OUTPUT"
+        echo "REDREDOAK_CONFIG=$RUNNER_TEMP/redredoak.config.json" >> "$GITHUB_ENV"
+        echo "REDREDOAK_NO_BANNER=1" >> "$GITHUB_ENV"
+
+    - name: Build
+      shell: bash
+      env:
+        IMAGE: ${{ steps.prep.outputs.image }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        CONTEXT: ${{ inputs.context }}
+        IN_BUILD: ${{ inputs.build }}
+      run: |
+        if [ "$IN_BUILD" = never ]; then exit 0; fi
+        if [ "$IN_BUILD" = auto ] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+          echo "$IMAGE is already on the runner; not rebuilding"; exit 0
+        fi
+        [ -f "$DOCKERFILE" ] || { echo "::error::Dockerfile not found: $DOCKERFILE (set the dockerfile input, or image + build: never)"; exit 2; }
+        docker build -f "$DOCKERFILE" -t "$IMAGE" "${CONTEXT:-$(dirname "$DOCKERFILE")}"
+
+    - name: Red Red Oak
+      id: run
+      shell: bash
+      env:
+        IMAGE: ${{ steps.prep.outputs.image }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        CONTEXT: ${{ inputs.context }}
+        MODE: ${{ inputs.mode }}
+        AI_KEY: ${{ inputs.ai-api-key }}
+        AI_PROVIDER: ${{ inputs.ai-provider }}
+        AI_MODEL: ${{ inputs.ai-model }}
+        AI_BASE_URL: ${{ inputs.ai-base-url }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        ALLOW_CODE: ${{ inputs.allow-code-edits }}
+        SMOKE_CMD: ${{ inputs.smoke-cmd }}
+        RUNTIME_CHECK: ${{ inputs.runtime-check }}
+        SUMMARY: ${{ inputs.job-summary }}
+      run: |
+        ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
+        args=(run "$IMAGE" -f "$DOCKERFILE" --context "$ctx" --no-progress)
+        if [ "$MODE" = scan ]; then
+          args+=(--report-only)
+        else
+          args+=(--attempts "$ATTEMPTS")
+          [ -n "$SMOKE_CMD" ] && args+=(--smoke-cmd "$SMOKE_CMD")
+          [ "$RUNTIME_CHECK" = false ] && args+=(--no-smoke)
+          [ "$ALLOW_CODE" = true ] && args+=(--allow-code-edits)
+          if [ -n "$AI_KEY" ]; then
+            case "$AI_PROVIDER" in
+              gemini) export GEMINI_API_KEY="$AI_KEY" ;;
+              openai) export OPENAI_API_KEY="$AI_KEY" ;;
+              anthropic) export ANTHROPIC_API_KEY="$AI_KEY" ;;
+              *) echo "::error::ai-provider must be gemini, openai or anthropic"; exit 2 ;;
+            esac
+            echo "::add-mask::$AI_KEY"
+            args+=(--provider "$AI_PROVIDER")
+            [ -n "$AI_MODEL" ] && args+=(--model "$AI_MODEL")
+            [ -n "$AI_BASE_URL" ] && args+=(--base-url "$AI_BASE_URL")
+          else
+            args+=(--rules-only)
+            echo "No ai-api-key: rule-based fixes only (no AI)."
+          fi
+        fi
+        before="$(git status --porcelain -- . ':(exclude,glob)**/.redredoak-backup/**' 2>/dev/null || true)"
+        set +e
+        python "$GITHUB_ACTION_PATH/redredoak.py" "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/redredoak.log"
+        rc=${PIPESTATUS[0]}
+        set -e
+        after="$(git status --porcelain -- . ':(exclude,glob)**/.redredoak-backup/**' 2>/dev/null || true)"
+        changed=false
+        [ "$MODE" = fix ] && [ "$before" != "$after" ] && changed=true
+        case "$MODE:$rc" in
+          scan:0) status=pass ;; scan:1) status=blocked ;;
+          fix:0) status=fixed ;; fix:1) status=not-fixed ;; *) status=error ;;
+        esac
+        {
+          echo "rc=$rc"
+          echo "status=$status"
+          echo "changed=$changed"
+        } >> "$GITHUB_OUTPUT"
+        if [ "$SUMMARY" = true ]; then
+          python "$GITHUB_ACTION_PATH/ci_summary.py" "$MODE" "$RUNNER_TEMP/redredoak.log" "$rc" "$IMAGE" --no-decision
+        fi
+
+    - name: Result
+      shell: bash
+      env:
+        RC: ${{ steps.run.outputs.rc }}
+        STATUS: ${{ steps.run.outputs.status }}
+        FAIL: ${{ inputs.fail-on-blocked }}
+      run: |
+        echo "Red Red Oak: $STATUS (exit $RC)"
+        if [ "$RC" -ge 2 ]; then echo "::error::Red Red Oak failed; see the log above"; exit 1; fi
+        if [ "$RC" = 1 ] && [ "$FAIL" = true ]; then
+          echo "::error::The image still breaks the vulnerability policy (set fail-on-blocked: false to only report)"
+          exit 1
+        fi

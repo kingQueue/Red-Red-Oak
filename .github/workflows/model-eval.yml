@@ -1,0 +1,92 @@
+# Model evaluation: does the AI repair fix what the rule-based fixer can't?
+#
+# Runs eval_gemini.py on the fixtures in tests/gemini/ (version caps, an end-of-life Debian
+# base, an API removed by the patched library). Each case is repaired for real and proven by
+# rebuild + runtime check + rescan. Run it from the Actions tab; nothing runs on push, so CI
+# stays free and offline.
+#
+# The live job runs in the redredoak-fix environment: it needs your approval and uses that
+# environment's GEMINI_API_KEY secret. The fixtures and findings are sent to the provider.
+name: model eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: "cases to run, space separated (empty = all: version-caps eol-buster api-break)"
+        default: ""
+      model:
+        description: model id (empty = the provider's default)
+        default: ""
+      attempts:
+        description: model attempts per case
+        default: "4"
+
+permissions:
+  contents: read
+
+jobs:
+  rules-baseline:
+    name: rules alone (no AI) must not fix them
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Rules-only run
+        env:
+          CASES: ${{ inputs.cases }}
+          REDREDOAK_NO_BANNER: "1"
+        run: |
+          args=(--rules-only --out "$RUNNER_TEMP/eval-rules.md")
+          for c in $CASES; do args+=(--case "$c"); done
+          python eval_gemini.py "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-rules
+          path: ${{ runner.temp }}/eval-rules.*
+
+  live:
+    name: live Gemini repair
+    needs: rules-baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: redredoak-fix
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check the environment really needs approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENV_NAME: redredoak-fix
+        run: |
+          curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/environments/$ENV_NAME" > env.json
+          python3 -c "import json,sys; d=json.load(open('env.json')); sys.exit(0 if any(r.get('type')=='required_reviewers' for r in d.get('protection_rules',[])) else 1)" \
+            || { echo "::error::Environment $ENV_NAME has no required reviewers, so this step would run without your approval. Add a reviewer in Settings > Environments > $ENV_NAME, then re-run."; exit 1; }
+          rm env.json
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Live evaluation
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CASES: ${{ inputs.cases }}
+          MODEL: ${{ inputs.model }}
+          ATTEMPTS: ${{ inputs.attempts }}
+          REDREDOAK_NO_BANNER: "1"
+        run: |
+          args=(--provider gemini --require-key --attempts "$ATTEMPTS" --out "$RUNNER_TEMP/eval-live.md")
+          [ -n "$MODEL" ] && args+=(--model "$MODEL")
+          for c in $CASES; do args+=(--case "$c"); done
+          python eval_gemini.py "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-live
+          path: ${{ runner.temp }}/eval-live.*

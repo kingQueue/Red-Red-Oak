@@ -86,11 +86,11 @@ class CiInit(unittest.TestCase):
             rc, out = self.run_init(str(root))
             wf = (root / ".github/workflows/redredoak.yml").read_text()
             rc2, _ = self.run_init(str(root))
-            rc3, _ = self.run_init(str(root), "--force", "--branches", "main", "--ref", "v1",
+            rc3, _ = self.run_init(str(root), "--force", "--branches", "main", "--ref", "v1.2.0",
                                    "--dockerfiles", "Dockerfile")
             wf3 = (root / ".github/workflows/redredoak.yml").read_text()
         self.assertEqual(rc, 0)
-        self.assertIn("uses: kingQueue/Red-Red-Oak/.github/workflows/redredoak.yml@prod", wf)
+        self.assertIn("uses: kingQueue/Red-Red-Oak/.github/workflows/redredoak.yml@v1", wf)
         self.assertIn("branches: [develop, main, prod]", wf)
         self.assertIn("group: redredoak-${{ github.ref }}", wf)
         self.assertIn("id-token: write", wf)
@@ -98,8 +98,8 @@ class CiInit(unittest.TestCase):
         self.assertIn("Dockerfile  ->", out)
         self.assertEqual(rc2, 2)  # exists, no --force
         self.assertEqual(rc3, 0)
-        self.assertIn("redredoak.yml@v1", wf3)
-        self.assertIn("redredoak_ref: v1", wf3)
+        self.assertIn("redredoak.yml@v1.2.0", wf3)
+        self.assertIn("redredoak_ref: v1.2.0", wf3)
         self.assertIn("dockerfiles: Dockerfile", wf3)
         self.assertIn("branches: [main]", wf3)
 
@@ -109,6 +109,27 @@ class CiInit(unittest.TestCase):
             rc, out = self.run_init(str(root))
         self.assertEqual(rc, 0)
         self.assertIn("skip cleanly", out)
+
+
+class ModelEval(unittest.TestCase):
+    def test_cases_are_complete(self):
+        import eval_gemini
+        cases = eval_gemini.load_cases(None)
+        self.assertEqual(set(cases), {"version-caps", "eol-buster", "api-break"})
+        for name, case in cases.items():
+            d = eval_gemini.CASES_DIR / name
+            self.assertTrue((d / "Dockerfile").is_file(), name)
+            self.assertTrue(case["why"])
+        self.assertTrue(cases["api-break"]["config"]["fix_allow_code"])
+        with self.assertRaises(SystemExit):
+            eval_gemini.load_cases(["nope"])
+
+    def test_live_run_without_key_skips_or_fails(self):
+        import eval_gemini
+        from unittest import mock
+        with mock.patch.dict("os.environ", {}, clear=True), mock.patch("builtins.print"):
+            self.assertEqual(eval_gemini.main(["--provider", "gemini"]), 0)
+            self.assertEqual(eval_gemini.main(["--provider", "gemini", "--require-key"]), 2)
 
 
 if __name__ == "__main__":
