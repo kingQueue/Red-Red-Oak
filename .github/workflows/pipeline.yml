@@ -1,0 +1,30 @@
+# develop -> prod release pipeline for this repository's demo image, using the approval gate.
+#   push to develop: build, scan, report; if blocked you may approve a Gemini fix + rescan.
+#   push to prod:    the same, plus a push approval when the image is clean and the repository
+#                    variable REGISTRY_IMAGE is set (e.g. us-central1-docker.pkg.dev/PROJECT/REPO/demo).
+# App repositories copy this file and point `dockerfile` at their own Dockerfile.
+name: pipeline
+
+on:
+  push:
+    branches: [develop, prod]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # the fix job pushes its changes to a redredoak/fix-* branch
+  actions: read     # the approval jobs check their environment has required reviewers
+  id-token: write   # keyless Google Cloud auth for the push
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  demo-image:
+    uses: ./.github/workflows/scan-gate.yml
+    with:
+      image: ${{ vars.REGISTRY_IMAGE || 'redredoak-demo' }}:${{ github.sha }}
+      dockerfile: examples/vulnerable-app/Dockerfile
+      allow_push: ${{ github.ref == 'refs/heads/prod' && vars.REGISTRY_IMAGE != '' }}
+      redredoak_ref: ${{ github.sha }}
+    secrets: inherit

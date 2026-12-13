@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import ci_summary
 import fixer
 import progress
 import rootcause
@@ -55,7 +56,7 @@ class StatusBarTests(unittest.TestCase):
             bar.stage("scan", "app:1")
             bar.done("PASS")
         lines = out.getvalue().splitlines()
-        self.assertTrue(lines[0].startswith("[ 20%] stage 4/8: scanning the image"))
+        self.assertTrue(lines[0].startswith("[ 20%] stage 4/9: scanning the image"))
         self.assertIn("app:1", lines[0])
         self.assertTrue(lines[1].startswith("[100%] PASS"))
 
@@ -68,7 +69,7 @@ class StatusBarTests(unittest.TestCase):
             line = bar.line()
         self.assertEqual(out.getvalue(), "hello\n")
         self.assertIn("% [", line)
-        self.assertIn("stage 5/8", line)
+        self.assertIn("stage 5/9", line)
         self.assertIn("root-cause analysis", line)
         self.assertIn("\r\x1b[2K", err.getvalue())
 
@@ -112,6 +113,7 @@ class RunCommandTests(unittest.TestCase):
             stage("report")
             log("ROOT CAUSE REPORT")
             stage("model")
+            stage("rules")
             stage("repair", attempt=1, of=2, step="ask")
             stage("repair", attempt=1, of=2, step="rescan")
             stage("finish")
@@ -133,7 +135,7 @@ class RunCommandTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         stages = [l for l in err.splitlines() if l.startswith("[")]
         names = ["checking Docker", "updating vulnerability", "scanning the image",
-                 "root-cause analysis", "preparing the repair model", "attempt 1/2: asking",
+                 "root-cause analysis", "preparing the repair", "rule-based fixes", "attempt 1/2: asking",
                  "attempt 1/2: rescanning", "writing the summary", "FIXED"]
         self.assertEqual(len(stages), len(names))
         for line, name in zip(stages, names):
@@ -215,6 +217,45 @@ class RemainingSummaryTests(unittest.TestCase):
             self.assertEqual(got, rc, status)
             self.assertIn("VULNERABILITIES STILL LEFT", text, status)
             self.assertTrue(text.rstrip().endswith("=" * 78), status)
+
+
+class CiSummaryTests(unittest.TestCase):
+    BLOCK = "\n".join(["=" * 78, "VULNERABILITIES STILL LEFT  app:1", "  2 blocking finding(s)", "=" * 78,
+                       "", "  urllib3 1.26.5", "    - HIGH 7.5 CVE-1", "", "=" * 78])
+
+    def test_extracts_whole_block(self):
+        log = "[BLOCKED] app:1\nnoise\n" + self.BLOCK + "\n[100%] BLOCKED (00:10)\n"
+        b = ci_summary.remaining_block(log)
+        self.assertTrue(b.startswith("=" * 78))
+        self.assertIn("CVE-1", b)
+        self.assertNotIn("[100%]", b)
+
+    def test_fixed_by_line(self):
+        self.assertEqual(ci_summary.fixed_by("Rule-based fixes (no AI): fixed everything\n"),
+                         "rules only, no AI (fixed everything)")
+        self.assertEqual(ci_summary.fixed_by("Rule-based fixes (no AI): partial: kept; then model gemini x\n"),
+                         "rules (no AI), then model gemini x")
+        self.assertTrue(ci_summary.fixed_by(
+            "Rule-based fixes (no AI): reverted: build failed; then model g\n").startswith("model g"))
+        self.assertEqual(ci_summary.fixed_by("nothing here"), "")
+
+    def test_decisions(self):
+        blocked = ci_summary.render("scan", "[BLOCKED] app:1\n" + self.BLOCK, 1, "app:1", True)
+        self.assertIn("**BLOCKED", blocked)
+        self.assertIn("redredoak-fix", blocked)
+        self.assertNotIn("redredoak-push", blocked)
+        self.assertIn("CVE-1", blocked)
+        clean = ci_summary.render("scan", "[PASS] app:1", 0, "app:1", True)
+        self.assertIn("redredoak-push", clean)
+        self.assertNotIn("redredoak-fix", clean)
+        self.assertIn("Pushing is off", ci_summary.render("scan", "", 0, "app:1", False))
+        log = ("Changes kept (review before committing):\n--- a/Dockerfile\n+RUN x\nbackup: b\n"
+               + self.BLOCK)
+        fixed = ci_summary.render("fix", log, 0, "app:1", True, "redredoak/fix-9")
+        self.assertIn("**FIXED", fixed)
+        self.assertIn("+RUN x", fixed)
+        self.assertIn("redredoak/fix-9", fixed)
+        self.assertIn("ERROR (exit 2)", ci_summary.render("scan", "", 2, "app:1", True))
 
 
 if __name__ == "__main__":

@@ -69,16 +69,20 @@ class Helpers(unittest.TestCase):
                 fixer.apply_edits({"files": [{"path": "Dockerfile", "content": "RUN x"}]}, allowed)
 
 
-class Loop(unittest.TestCase):
+class LoopBase(unittest.TestCase):
     """Drive repair() with a scripted model, build and scanner."""
 
-    def run_repair(self, model_replies, build_ok, candidate_findings, attempts=3, smokes=None):
+    def run_repair(self, model_replies, build_ok, candidate_findings, attempts=3, smokes=None,
+                   rules=False, rules_only=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         d = Path(tmp.name)
         (d / "Dockerfile").write_text("FROM debian:12.0\n")
         reports = d / "reports"
-        cfg = {**redredoak.DEFAULTS, "reports_dir": str(reports)}
+        cfg = {**redredoak.DEFAULTS, "reports_dir": str(reports), "fix_rules": rules}
+        if rules_only:
+            cfg["_rules_only"] = True
+        self.picked = []
 
         base = {"passed": False, "blocking": [F("CVE-1", "openssl"), F("CVE-2", "zlib")],
                 "eol_block": False, "os": {"family": "debian", "version": "12.0"}}
@@ -102,7 +106,8 @@ class Loop(unittest.TestCase):
             smoke_calls.append(image)
             return next(smoke_iter, (True, ""))
         with mock.patch.object(redredoak, "scan", side_effect=fake_scan), \
-             mock.patch.object(fixer, "pick_model", return_value="fake-coder"), \
+             mock.patch.object(fixer, "pick_model",
+                               side_effect=lambda c: self.picked.append(1) or "fake-coder"), \
              mock.patch.object(fixer, "ask_model", side_effect=lambda *a: next(replies)), \
              mock.patch.object(fixer, "docker_build", side_effect=lambda *a: (next(builds), "boom")), \
              mock.patch.object(fixer, "image_history", return_value="FROM debian"), \
@@ -115,6 +120,10 @@ class Loop(unittest.TestCase):
 
     def edit(self, text):
         return {"analysis": "bump", "files": [{"path": "Dockerfile", "content": text}]}
+
+
+class Loop(LoopBase):
+    """The model loop on its own (rules off)."""
 
     def test_fixed_first_try_and_retagged(self):
         s, d, tagged = self.run_repair([self.edit("FROM debian:12.9\n")], [True], [[]])
@@ -172,6 +181,48 @@ class Loop(unittest.TestCase):
         s, d, _ = self.run_repair([bad], [], [], attempts=1)
         self.assertEqual(s["status"], "failed")
         self.assertIn("wasn't given", s["attempts"][0]["error"])
+
+
+class RulesFirst(LoopBase):
+    """The rule-based pass runs before the model and can make the model unnecessary."""
+
+    def test_rules_fix_everything_without_a_model(self):
+        s, d, tagged = self.run_repair([], [True], [[]], rules=True)
+        self.assertEqual(s["status"], "fixed")
+        self.assertEqual(self.picked, [])  # no model was even created
+        self.assertTrue(s["model"].startswith("none"))
+        self.assertEqual(s["rules"]["result"], "fixed everything")
+        self.assertEqual(s["attempts"][0]["by"], "rules")
+        self.assertIn("apt-get upgrade -y", (d / "Dockerfile").read_text())
+        self.assertIn(["docker", "tag", "redredoak-fix/app_1:candidate", "app:1"], tagged)
+
+    def test_rules_partial_then_model_finishes(self):
+        s, d, _ = self.run_repair([self.edit("FROM debian:12.9\nRUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*\n")],
+                                  [True, True], [[F("CVE-2", "zlib")], []], rules=True)
+        self.assertEqual(s["status"], "fixed")
+        self.assertEqual(self.picked, [1])
+        self.assertEqual(s["rules"]["result"], "partial: kept")
+        self.assertEqual([a["by"] for a in s["attempts"]], ["rules", "model"])
+
+    def test_rules_build_failure_is_reverted_and_told_to_model(self):
+        prompts = []
+        orig = fixer.build_prompt
+
+        def spy(*a, **k):
+            prompts.append(orig(*a, **k))
+            return prompts[-1]
+        with mock.patch.object(fixer, "build_prompt", side_effect=spy):
+            s, d, _ = self.run_repair([self.edit("FROM debian:12.9\n")], [False, True], [[]], rules=True)
+        self.assertEqual(s["status"], "fixed")
+        self.assertEqual(s["rules"]["result"], "reverted: build failed")
+        self.assertIn("rule-based edit was tried first and reverted", prompts[0])
+        self.assertEqual((d / "Dockerfile").read_text(), "FROM debian:12.9\n")
+
+    def test_rules_only_never_contacts_a_model(self):
+        s, d, _ = self.run_repair([], [True], [[F("CVE-2", "zlib")]], rules=True, rules_only=True)
+        self.assertEqual(s["status"], "partial")
+        self.assertEqual(self.picked, [])
+        self.assertIn("apt-get upgrade", (d / "Dockerfile").read_text())  # partial edit kept
 
 
 if __name__ == "__main__":

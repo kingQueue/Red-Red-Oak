@@ -1,24 +1,37 @@
-# Reusable pre-push gate. Other repositories call it instead of paying for registry scanning:
+# Reusable approval gate: build -> scan + report -> YOU decide.
 #
+#   scan       (automatic)  build the image, Trivy scan + root-cause report (no AI), report in
+#                           the run summary. The image is saved as an artifact.
+#   push       (approval: redredoak-push)  only when the scan passed and pushing is allowed:
+#                           pushes the exact image that was scanned.
+#   fix        (approval: redredoak-fix)   only when the scan is blocked: rule-based fixes
+#                           (no AI) first, then Gemini for what is left (only if GEMINI_API_KEY is
+#                           set); the image is rebuilt and rescanned, a new report is written, and the
+#                           changed files go to a branch redredoak/fix-<branch>-<run>. Gemini is never
+#                           called unless you approve this job.
+#   push-fixed (approval: redredoak-push)  only when the fix verified clean: pushes the fixed image.
+#
+# The approvals are GitHub "environments" with required reviewers (Settings > Environments).
+# Every gated job first checks its environment really has required reviewers and fails if not,
+# so a missing setting can never turn an approval into an automatic run.
+#
+# Most repositories should call redredoak.yml instead: it finds the Dockerfiles itself, skips
+# cleanly when there are none, and calls this gate once per image. To call the gate directly:
 #   jobs:
 #     image:
 #       uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@prod
 #       with:
 #         image: us-central1-docker.pkg.dev/PROJECT/REPO/app:${{ github.sha }}
-#         dockerfile: Dockerfile
-#         push: ${{ github.ref == 'refs/heads/main' }}
-#       secrets: inherit   # GEMINI_API_KEY (optional), GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT
-#
-# Steps: build -> Trivy scan + root-cause report (deterministic, no AI) -> push only if it passes.
-# If it is blocked and GEMINI_API_KEY is set, Gemini proposes a repair; the job still fails and
-# the proposed diff and reports are uploaded as an artifact for a person to review.
+#         allow_push: ${{ github.ref == 'refs/heads/prod' }}
+#       secrets: inherit   # GEMINI_API_KEY, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT
+# The caller needs: permissions: { contents: write, id-token: write, actions: read }
 name: scan-gate
 
 on:
   workflow_call:
     inputs:
       image:
-        description: full image reference to build, scan and (optionally) push
+        description: full image reference to build, scan and (after approval) push
         type: string
         required: true
       dockerfile:
@@ -28,14 +41,10 @@ on:
         description: build context (default the Dockerfile's folder)
         type: string
         default: ""
-      push:
-        description: push the image to the registry when it passes
+      allow_push:
+        description: offer the push approval (e.g. only on prod)
         type: boolean
         default: false
-      repair:
-        description: ask Gemini for a repair when the image is blocked (needs GEMINI_API_KEY)
-        type: boolean
-        default: true
       gemini_model:
         type: string
         default: gemini-3.5-flash-lite
@@ -43,9 +52,13 @@ on:
         type: number
         default: 2
       redredoak_ref:
-        description: Red Red Oak branch or tag to run
+        description: Red Red Oak branch, tag or commit to run
         type: string
         default: prod
+      artifact_suffix:
+        description: appended to artifact and fix-branch names, so several images can run in one workflow
+        type: string
+        default: ""
     secrets:
       GEMINI_API_KEY:
         required: false
@@ -54,19 +67,19 @@ on:
       GCP_SERVICE_ACCOUNT:
         required: false
 
-permissions:
-  contents: read
-  id-token: write   # keyless auth to Google Cloud (Workload Identity Federation) for the push
+env:
+  IMAGE: ${{ inputs.image }}
+  DOCKERFILE: ${{ inputs.dockerfile }}
+  CONTEXT: ${{ inputs.context }}
+  REDREDOAK_NO_BANNER: "1"
 
 jobs:
-  gate:
+  scan:
     runs-on: ubuntu-latest
-    env:
-      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      REDREDOAK_NO_BANNER: "1"
-      IMAGE: ${{ inputs.image }}
-      DOCKERFILE: ${{ inputs.dockerfile }}
-      CONTEXT: ${{ inputs.context }}
+    permissions:
+      contents: read
+    outputs:
+      rc: ${{ steps.scan.outputs.rc }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/checkout@v5
@@ -80,41 +93,195 @@ jobs:
       - name: Build
         run: |
           ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
-          echo "CTX=$ctx" >> "$GITHUB_ENV"
           docker build -f "$DOCKERFILE" -t "$IMAGE" "$ctx"
       - name: Scan + root-cause report (no AI)
         id: scan
         run: |
+          ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
           set +e
-          python .redredoak/redredoak.py run "$IMAGE" -f "$DOCKERFILE" --context "$CTX" --report-only
-          echo "rc=$?" >> "$GITHUB_OUTPUT"
-      - name: Gemini repair proposal (blocked images only)
-        if: steps.scan.outputs.rc == '1' && inputs.repair && env.GEMINI_API_KEY != ''
-        run: |
-          set +e
-          python .redredoak/redredoak.py run "$IMAGE" -f "$DOCKERFILE" --context "$CTX" \
-            --skip-db-update --no-retag --provider gemini --model "${{ inputs.gemini_model }}" \
-            --attempts ${{ inputs.attempts }}
-          git diff > .redredoak/reports/proposed-fix.diff
-          exit 0
+          python .redredoak/redredoak.py run "$IMAGE" -f "$DOCKERFILE" --context "$ctx" \
+            --report-only 2>&1 | tee scan.log
+          rc=${PIPESTATUS[0]}
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          python .redredoak/ci_summary.py scan scan.log "$rc" "$IMAGE" \
+            ${{ inputs.allow_push && '--push-allowed' || '' }}
+          [ "$rc" -le 1 ]   # 2 = error: fail the job
+      - name: Save the scanned image
+        run: docker save "$IMAGE" | gzip > image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: redredoak-image${{ inputs.artifact_suffix }}
+          path: image.tar.gz
+          retention-days: 3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: redredoak-reports
-          path: .redredoak/reports/
+          name: redredoak-scan-reports${{ inputs.artifact_suffix }}
+          path: |
+            .redredoak/reports/
+            scan.log
           retention-days: 30
-      - name: Fail when blocked
-        if: steps.scan.outputs.rc != '0'
+
+  push:
+    needs: scan
+    if: needs.scan.outputs.rc == '0' && inputs.allow_push
+    runs-on: ubuntu-latest
+    environment: redredoak-push
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Check this approval step requires a reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENV_NAME: redredoak-push
         run: |
-          echo "::error::$IMAGE fails the vulnerability policy (exit ${{ steps.scan.outputs.rc }}); see the redredoak-reports artifact"
-          exit 1
+          curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/environments/$ENV_NAME" > env.json
+          python3 -c "import json,sys; d=json.load(open('env.json')); sys.exit(0 if any(r.get('type')=='required_reviewers' for r in d.get('protection_rules',[])) else 1)" \
+            || { echo "::error::Environment $ENV_NAME has no required reviewers, so this step would run without your approval. Add a reviewer in Settings > Environments > $ENV_NAME, then re-run."; exit 1; }
+          rm env.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: redredoak-image${{ inputs.artifact_suffix }}
+      - run: gunzip -c image.tar.gz | docker load
       - uses: google-github-actions/auth@v2
-        if: inputs.push
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
-      - name: Push to the registry (only reached when the gate passed)
-        if: inputs.push
+      - name: Push the approved image
         run: |
           gcloud auth configure-docker "${IMAGE%%/*}" --quiet
           docker push "$IMAGE"
+          echo "Pushed \`$IMAGE\` after approval." >> "$GITHUB_STEP_SUMMARY"
+
+  fix:
+    needs: scan
+    if: needs.scan.outputs.rc == '1'
+    runs-on: ubuntu-latest
+    environment: redredoak-fix
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      rc: ${{ steps.fix.outputs.rc }}
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    steps:
+      - name: Check this approval step requires a reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENV_NAME: redredoak-fix
+        run: |
+          curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/environments/$ENV_NAME" > env.json
+          python3 -c "import json,sys; d=json.load(open('env.json')); sys.exit(0 if any(r.get('type')=='required_reviewers' for r in d.get('protection_rules',[])) else 1)" \
+            || { echo "::error::Environment $ENV_NAME has no required reviewers, so this step would run without your approval. Add a reviewer in Settings > Environments > $ENV_NAME, then re-run."; exit 1; }
+          rm env.json
+      - name: Check the Gemini key (optional)
+        id: key
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then echo "mode=ai" >> "$GITHUB_OUTPUT"; else
+            echo "mode=rules" >> "$GITHUB_OUTPUT"
+            echo "::warning::GEMINI_API_KEY is not set, so only the rule-based fixes (no AI) run. Add it as a secret on the redredoak-fix environment to let Gemini handle what the rules can't."
+          fi
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: kingQueue/Red-Red-Oak
+          ref: ${{ inputs.redredoak_ref }}
+          path: .redredoak
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: redredoak-image${{ inputs.artifact_suffix }}
+      - run: gunzip -c image.tar.gz | docker load && rm image.tar.gz
+      - name: Fix (rules first, Gemini only for what is left), rebuild, rescan, verify
+        id: fix
+        run: |
+          ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
+          extra=""
+          [ "${{ steps.key.outputs.mode }}" = "rules" ] && extra="--rules-only"
+          set +e
+          python .redredoak/redredoak.py run "$IMAGE" -f "$DOCKERFILE" --context "$ctx" \
+            --provider gemini --model "${{ inputs.gemini_model }}" --attempts ${{ inputs.attempts }} \
+            $extra 2>&1 | tee fix.log
+          rc=${PIPESTATUS[0]}
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "RC=$rc" >> "$GITHUB_ENV"
+      - name: Push the changed files to a branch
+        id: branch
+        env:
+          SOURCE_REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          git status --porcelain -- . ':!.redredoak' ':(exclude,glob)**/.redredoak-backup/**' ':!fix.log' | grep -q . || exit 0
+          # name the branch after the branch the scan ran on, e.g. redredoak/fix-develop-123
+          src="$(printf '%s' "$SOURCE_REF" | tr -c 'A-Za-z0-9._/-' '-' | sed 's#^/*##; s#/*$##')"
+          b="redredoak/fix-${src:-unknown}${{ inputs.artifact_suffix }}-${{ github.run_id }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$b"
+          git add -A -- . ':!.redredoak' ':(exclude,glob)**/.redredoak-backup/**' ':!fix.log'
+          git commit -m "Red Red Oak: repair for $IMAGE (run ${{ github.run_id }}, exit $RC)"
+          git push origin "$b"
+          echo "name=$b" >> "$GITHUB_OUTPUT"
+      - name: Report
+        if: always()
+        run: |
+          [ -f fix.log ] || exit 0
+          python .redredoak/ci_summary.py fix fix.log "${RC:-2}" "$IMAGE" \
+            ${{ inputs.allow_push && '--push-allowed' || '' }} --branch "${{ steps.branch.outputs.name }}"
+      - name: Save the fixed image
+        if: steps.fix.outputs.rc == '0'
+        run: docker save "$IMAGE" | gzip > fixed.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: steps.fix.outputs.rc == '0'
+        with:
+          name: redredoak-fixed-image${{ inputs.artifact_suffix }}
+          path: fixed.tar.gz
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: redredoak-fix-reports${{ inputs.artifact_suffix }}
+          path: |
+            .redredoak/reports/
+            fix.log
+          retention-days: 30
+
+  push-fixed:
+    needs: fix
+    if: needs.fix.outputs.rc == '0' && inputs.allow_push
+    runs-on: ubuntu-latest
+    environment: redredoak-push
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Check this approval step requires a reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENV_NAME: redredoak-push
+        run: |
+          curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/environments/$ENV_NAME" > env.json
+          python3 -c "import json,sys; d=json.load(open('env.json')); sys.exit(0 if any(r.get('type')=='required_reviewers' for r in d.get('protection_rules',[])) else 1)" \
+            || { echo "::error::Environment $ENV_NAME has no required reviewers, so this step would run without your approval. Add a reviewer in Settings > Environments > $ENV_NAME, then re-run."; exit 1; }
+          rm env.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: redredoak-fixed-image${{ inputs.artifact_suffix }}
+      - run: gunzip -c fixed.tar.gz | docker load
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - name: Push the approved fixed image
+        run: |
+          gcloud auth configure-docker "${IMAGE%%/*}" --quiet
+          docker push "$IMAGE"
+          echo "Pushed the fixed \`$IMAGE\` after approval." >> "$GITHUB_STEP_SUMMARY"

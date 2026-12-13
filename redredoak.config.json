@@ -27,6 +27,7 @@
   "fix_max_attempts": 4,
   "fix_build_timeout_sec": 1800,
   "fix_remove_pip_at_runtime": true,
+  "fix_rules": true,
   "fix_smoke": true,
   "fix_smoke_seconds": 8,
   "fix_smoke_cmd": "",

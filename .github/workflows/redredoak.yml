@@ -1,0 +1,115 @@
+# Red Red Oak for any repository: find the Dockerfiles, then run the approval gate once per image.
+#
+#   detect  (automatic)  lists the repository's Dockerfiles (or the ones you name). None found:
+#                        the run ends green with "nothing to scan" and nothing else runs.
+#   gate    one scan-gate.yml run per image: build, scan + root-cause report (no AI), then your
+#           approval to fix (rules first, Gemini only for what is left) or to push.
+#
+# Add it to an app repository with `python redredoak.py ci-init PATH_TO_REPO`, or copy this:
+#
+#   name: redredoak
+#   on:
+#     push:
+#       branches: [develop, main, prod]
+#     workflow_dispatch:
+#   permissions:
+#     contents: write   # the fix job pushes a redredoak/fix-* branch
+#     actions: read     # approval jobs check their environment has required reviewers
+#     id-token: write   # keyless Google Cloud auth for the push
+#   jobs:
+#     redredoak:
+#       uses: kingQueue/Red-Red-Oak/.github/workflows/redredoak.yml@prod
+#       secrets: inherit   # GEMINI_API_KEY (optional), GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT
+#
+# Then, in that repository: Settings > Environments > create `redredoak-fix` and `redredoak-push`,
+# each with you as a required reviewer. Optional: the GEMINI_API_KEY secret on redredoak-fix, and
+# the REGISTRY_IMAGE variable plus GCP_* secrets to push.
+name: redredoak
+
+on:
+  workflow_call:
+    inputs:
+      dockerfiles:
+        description: comma/newline list of Dockerfiles. Empty = find them in the repository
+        type: string
+        default: ""
+      exclude:
+        description: globs skipped when finding Dockerfiles (empty = examples, tests, vendored code)
+        type: string
+        default: ""
+      context:
+        description: build context for every image (empty = each Dockerfile's folder)
+        type: string
+        default: ""
+      image:
+        description: image name without tag (empty = the REGISTRY_IMAGE variable, else the repo name, local only)
+        type: string
+        default: ""
+      push_branches:
+        description: branches where the push approval is offered (needs an image name)
+        type: string
+        default: prod
+      gemini_model:
+        type: string
+        default: gemini-3.5-flash-lite
+      attempts:
+        type: number
+        default: 2
+      redredoak_ref:
+        description: Red Red Oak branch, tag or commit to run (keep it the same as the @ref you call)
+        type: string
+        default: prod
+    secrets:
+      GEMINI_API_KEY:
+        required: false
+      GCP_WORKLOAD_IDENTITY_PROVIDER:
+        required: false
+      GCP_SERVICE_ACCOUNT:
+        required: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      count: ${{ steps.find.outputs.count }}
+      images: ${{ steps.find.outputs.images }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: kingQueue/Red-Red-Oak
+          ref: ${{ inputs.redredoak_ref }}
+          path: .redredoak
+      - name: Find Dockerfiles
+        id: find
+        env:
+          DOCKERFILES: ${{ inputs.dockerfiles }}
+          EXCLUDE: ${{ inputs.exclude }}
+          IMAGE_NAME: ${{ inputs.image || vars.REGISTRY_IMAGE }}
+          PUSH_BRANCHES: ${{ inputs.push_branches }}
+        run: |
+          python3 .redredoak/ci_detect.py --dockerfiles "$DOCKERFILES" --exclude "$EXCLUDE" \
+            --image "$IMAGE_NAME" --push-branches "$PUSH_BRANCHES" | tee -a "$GITHUB_OUTPUT"
+          echo "### Red Red Oak: $(grep '^summary=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2-)" >> "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    needs: detect
+    if: needs.detect.outputs.count != '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.detect.outputs.images) }}
+    # A full reference: a local ./ path would be looked up in the calling repository.
+    uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@prod
+    with:
+      image: ${{ matrix.image }}
+      dockerfile: ${{ matrix.dockerfile }}
+      context: ${{ inputs.context || matrix.context }}
+      allow_push: ${{ matrix.allow_push }}
+      artifact_suffix: ${{ matrix.suffix }}
+      gemini_model: ${{ inputs.gemini_model }}
+      attempts: ${{ inputs.attempts }}
+      redredoak_ref: ${{ inputs.redredoak_ref }}
+    secrets: inherit
