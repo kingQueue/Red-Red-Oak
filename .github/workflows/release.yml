@@ -1,0 +1,79 @@
+# Release flow: develop -> main -> promote main to prod -> THIS workflow -> tags + draft release.
+#
+# Other repositories use a version tag, never a branch:
+#   uses: kingQueue/Red-Red-Oak@v1                                   (the action)
+#   uses: kingQueue/Red-Red-Oak/.github/workflows/redredoak.yml@v1   (the approval workflow)
+# This workflow tags prod's head as vX.Y.Z, moves the major tag vX to it (so @v1 users get the
+# update), and creates a DRAFT release. To list it on GitHub Marketplace: open the draft, tick
+# "Publish this Action to the GitHub Marketplace", pick a category, publish.
+#
+# A breaking change (renamed input, changed outputs, different exit codes) gets a new major
+# version, so @v1 users are never broken by it.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: version to release, e.g. 1.0.0 (no leading v)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: prod
+          fetch-depth: 0
+      - name: Check the version and that CI passed on prod's head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must look like 1.2.3, got '$VERSION'"; exit 1; }
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::v$VERSION already exists"; exit 1
+          fi
+          sha=$(git rev-parse HEAD)
+          concl=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow CI --commit "$sha" \
+                  --json conclusion -q '[.[] | select(.conclusion == "success")] | length')
+          echo "green CI runs on prod $sha: ${concl:-0}"
+          [ "${concl:-0}" -ge 1 ] || { echo "::error::CI has not passed on prod's head ($sha)"; exit 1; }
+          latest=$(git tag -l 'v*.*.*' --sort=-v:refname | head -1)
+          if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]; then
+            echo "::error::v$VERSION is not newer than $latest"; exit 1
+          fi
+          echo "SHA=$sha" >> "$GITHUB_ENV"
+          echo "MAJOR=v${VERSION%%.*}" >> "$GITHUB_ENV"
+      - name: Create v${{ inputs.version }} and a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$SHA" --draft \
+            --title "v$VERSION" --generate-notes
+      - name: Move ${{ env.MAJOR }} to this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/refs/tags/$MAJOR" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$MAJOR" -f sha="$SHA" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$MAJOR" -f sha="$SHA" >/dev/null
+          fi || {
+            echo "::error::Could not move $MAJOR (the token may lack permission). From your clone run: git fetch --tags && git tag -f $MAJOR $SHA && git push -f origin $MAJOR"
+            exit 1
+          }
+          {
+            echo "### Released v${{ inputs.version }} (draft)"
+            echo ""
+            echo "- \`$MAJOR\` now points to \`$SHA\`, so everyone on \`@$MAJOR\` gets this version."
+            echo "- The release is a **draft**: open it under Releases, tick *Publish this Action to the"
+            echo "  GitHub Marketplace* (first time: accept the Marketplace agreement), and publish."
+          } >> "$GITHUB_STEP_SUMMARY"

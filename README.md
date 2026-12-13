@@ -19,6 +19,68 @@ scanning. Images are scanned on your machine **before** they are pushed.
 > warranty of any kind. Keep a managed scanner in place for production images, and review
 > every result and change yourself.
 
+## Use it in your repository (GitHub Actions)
+
+Two ways, both free on public repositories, both running entirely on GitHub's runner:
+
+**A. One step in your own workflow** (the action):
+
+```yaml
+- uses: actions/checkout@v5
+- uses: kingQueue/Red-Red-Oak@v1
+  with:
+    mode: scan                    # scan + root-cause report; fails the job if the image is blocked
+    dockerfile: Dockerfile
+```
+
+```yaml
+- uses: kingQueue/Red-Red-Oak@v1
+  id: oak
+  with:
+    mode: fix                     # rule-based fixes, then AI only for what is left, all verified
+    ai-api-key: ${{ secrets.GEMINI_API_KEY }}   # optional; without it: rules only, no AI
+- if: steps.oak.outputs.changed-files == 'true'
+  run: git diff                   # or open a pull request with the changes
+```
+
+| Input | Default | |
+|---|---|---|
+| `mode` | `scan` | `scan`, or `fix` (repair, rebuild, rescan, verify, retag) |
+| `image` | built from `dockerfile` | an image already on the runner |
+| `dockerfile` / `context` | `Dockerfile` / its folder | |
+| `build` | `auto` | `auto` (build if missing), `always`, `never` |
+| `config` | `.redredoak.json` if present | policy file: `fail_on`, ignore list, ... ([Policy](#policy-redredoakconfigjson)) |
+| `fail-on` | policy (`HIGH`) | lowest blocking severity |
+| `ai-api-key`, `ai-provider`, `ai-model`, `ai-base-url` | none, `gemini` | repair model; `openai` covers any OpenAI-compatible API, also `anthropic` |
+| `attempts`, `smoke-cmd`, `runtime-check` | `2`, none, `true` | repair limits and the "still starts" check |
+| `fail-on-blocked`, `job-summary` | `true`, `true` | |
+
+Outputs: `status` (`pass`, `blocked`, `fixed`, `not-fixed`, `error`), `exit-code` (0/1/2),
+`image`, `changed-files`, `reports-dir` (JSON reports, worth uploading as an artifact).
+
+**B. The full approval pipeline** (finds every Dockerfile, skips repositories without one, and
+waits for you before fixing or pushing). Add this as `.github/workflows/redredoak.yml`, or run
+`python redredoak.py ci-init PATH_TO_REPO`:
+
+```yaml
+name: redredoak
+on:
+  push:
+    branches: [develop, main, prod]
+  workflow_dispatch:
+permissions: { contents: write, actions: read, id-token: write }
+jobs:
+  redredoak:
+    uses: kingQueue/Red-Red-Oak/.github/workflows/redredoak.yml@v1
+    secrets: inherit
+```
+
+Then create the `redredoak-fix` and `redredoak-push` environments with yourself as required
+reviewer ([details](#the-approval-gate)). Your secrets stay in your repository.
+
+**Versions:** `@v1` follows every compatible release; pin `@v1.2.0` (or a commit SHA) to stay
+fixed. Breaking changes get a new major version. MIT licensed, see [LICENSE](LICENSE).
+
 | GCP container scanning | Here |
 |---|---|
 | OS package CVEs (Debian, Ubuntu, Alpine, RHEL, CentOS…) | yes (Trivy engine) |
@@ -344,9 +406,20 @@ list instead of detection), `--ref` (Red Red Oak version, default `prod`), `--fo
 file). Inputs that `ci-init` doesn't set (`exclude`, `context`, `image`, `gemini_model`,
 `attempts`) can be added under `with:` in the generated file.
 
-Updates reach every app repository when you promote `main` to `prod`: they call `@prod`, and
-`redredoak.yml` always calls `scan-gate.yml@prod`. Pin `--ref` to a tag if you want an app to stay
-on a fixed version.
+Updates reach app repositories through release tags, not branches: `ci-init` writes `@v1`, and
+`redredoak.yml@v1` calls `scan-gate.yml@v1`. Use `--ref v1.2.0` to pin an exact version.
+
+### Releasing (maintainers)
+
+1. Merge `develop` into `main` (pull request, CI green), then run **promote main to prod**.
+2. Run the **release** workflow with a version such as `1.0.0`. It checks CI passed on `prod`'s
+   head, creates the tag `v1.0.0`, moves `v1` to it, and creates a **draft** release.
+3. To list it on GitHub Marketplace: open the draft under *Releases*, tick *Publish this Action
+   to the GitHub Marketplace* (the first time, accept the Marketplace Developer Agreement; it
+   needs two-factor authentication), pick a category, and publish.
+
+The CI job `action` runs `action.yml` on the demo in both modes on every push, so a broken
+action never reaches a release.
 
 ### Cost compared with GCP scanning
 
@@ -383,3 +456,8 @@ python test_autopatch.py
 python test_ci.py
 ```
 All offline: no Docker, model or network needed.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The software is provided as is, without warranty; see the advisory
+at the top.

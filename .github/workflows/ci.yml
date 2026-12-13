@@ -57,3 +57,44 @@ jobs:
           name: demo-scan-reports
           path: reports/
           retention-days: 14
+
+  action:
+    # The published action (action.yml), used the way other repositories use it.
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: scan mode reports the demo as blocked
+        id: scan
+        uses: ./
+        with:
+          mode: scan
+          dockerfile: examples/vulnerable-app/Dockerfile
+          fail-on-blocked: "false"
+      - name: fix mode, rules only (no key), must verify clean
+        id: fix
+        uses: ./
+        with:
+          mode: fix
+          image: ${{ steps.scan.outputs.image }}
+          dockerfile: examples/vulnerable-app/Dockerfile
+      - name: Check the outputs
+        env:
+          SCAN: ${{ steps.scan.outputs.status }}
+          SCAN_RC: ${{ steps.scan.outputs.exit-code }}
+          FIX: ${{ steps.fix.outputs.status }}
+          CHANGED: ${{ steps.fix.outputs.changed-files }}
+          REPORTS: ${{ steps.fix.outputs.reports-dir }}
+        run: |
+          echo "scan: $SCAN ($SCAN_RC)  fix: $FIX  changed: $CHANGED  reports: $REPORTS"
+          [ "$SCAN" = blocked ] && [ "$SCAN_RC" = 1 ] || { echo "::error::scan should be blocked/1"; exit 1; }
+          [ "$FIX" = fixed ] || { echo "::error::rules-only fix should verify clean"; exit 1; }
+          [ "$CHANGED" = true ] || { echo "::error::fix should report changed files"; exit 1; }
+          ls "$REPORTS" | grep -q . || { echo "::error::no reports in $REPORTS"; exit 1; }
+          git diff --stat
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: action-reports
+          path: ${{ runner.temp }}/redredoak-reports/
+          retention-days: 7

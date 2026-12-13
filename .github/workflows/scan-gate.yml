@@ -19,7 +19,7 @@
 # cleanly when there are none, and calls this gate once per image. To call the gate directly:
 #   jobs:
 #     image:
-#       uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@prod
+#       uses: kingQueue/Red-Red-Oak/.github/workflows/scan-gate.yml@v1
 #       with:
 #         image: us-central1-docker.pkg.dev/PROJECT/REPO/app:${{ github.sha }}
 #         allow_push: ${{ github.ref == 'refs/heads/prod' }}
@@ -54,7 +54,7 @@ on:
       redredoak_ref:
         description: Red Red Oak branch, tag or commit to run
         type: string
-        default: prod
+        default: v1
       artifact_suffix:
         description: appended to artifact and fix-branch names, so several images can run in one workflow
         type: string

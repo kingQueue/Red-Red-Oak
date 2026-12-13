@@ -55,7 +55,8 @@ def fixed_by(log: str) -> str:
     return f"rules only, no AI ({text})"
 
 
-def render(mode: str, log: str, rc: int, image: str, push_allowed: bool, branch: str = "") -> str:
+def render(mode: str, log: str, rc: int, image: str, push_allowed: bool, branch: str = "",
+           decision: bool = True) -> str:
     out = [f"## Red Red Oak {'scan' if mode == 'scan' else 'fix + rescan'}: `{image}`", ""]
     if rc == 0:
         status = "PASS: meets the vulnerability policy" if mode == "scan" else \
@@ -82,6 +83,9 @@ def render(mode: str, log: str, rc: int, image: str, push_allowed: bool, branch:
     block = remaining_block(log)
     if block:
         out += ["### What is left", "", "```text", block, "```", ""]
+    if not decision:  # used as a plain step (action.yml): no approval gates to explain
+        out += ["Full reports: the `reports-dir` output of this step."]
+        return "\n".join(out) + "\n"
     out += ["### Your decision", ""]
     if mode == "scan" and rc == 0:
         out.append("- **Push:** approve the `redredoak-push` environment in *Review deployments* "
@@ -111,10 +115,11 @@ def main(argv=None) -> int:
     p.add_argument("image")
     p.add_argument("--push-allowed", action="store_true")
     p.add_argument("--branch", default="")
+    p.add_argument("--no-decision", action="store_true", help="omit the approval instructions")
     a = p.parse_args(argv)
     with open(a.log, encoding="utf-8", errors="replace") as fh:
         log = fh.read()
-    md = render(a.mode, log, a.rc, a.image, a.push_allowed, a.branch)
+    md = render(a.mode, log, a.rc, a.image, a.push_allowed, a.branch, not a.no_decision)
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
         with open(path, "a", encoding="utf-8") as fh:

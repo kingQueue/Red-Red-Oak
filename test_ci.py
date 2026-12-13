@@ -86,11 +86,11 @@ class CiInit(unittest.TestCase):
             rc, out = self.run_init(str(root))
             wf = (root / ".github/workflows/redredoak.yml").read_text()
             rc2, _ = self.run_init(str(root))
-            rc3, _ = self.run_init(str(root), "--force", "--branches", "main", "--ref", "v1",
+            rc3, _ = self.run_init(str(root), "--force", "--branches", "main", "--ref", "v1.2.0",
                                    "--dockerfiles", "Dockerfile")
             wf3 = (root / ".github/workflows/redredoak.yml").read_text()
         self.assertEqual(rc, 0)
-        self.assertIn("uses: kingQueue/Red-Red-Oak/.github/workflows/redredoak.yml@prod", wf)
+        self.assertIn("uses: kingQueue/Red-Red-Oak/.github/workflows/redredoak.yml@v1", wf)
         self.assertIn("branches: [develop, main, prod]", wf)
         self.assertIn("group: redredoak-${{ github.ref }}", wf)
         self.assertIn("id-token: write", wf)
@@ -98,8 +98,8 @@ class CiInit(unittest.TestCase):
         self.assertIn("Dockerfile  ->", out)
         self.assertEqual(rc2, 2)  # exists, no --force
         self.assertEqual(rc3, 0)
-        self.assertIn("redredoak.yml@v1", wf3)
-        self.assertIn("redredoak_ref: v1", wf3)
+        self.assertIn("redredoak.yml@v1.2.0", wf3)
+        self.assertIn("redredoak_ref: v1.2.0", wf3)
         self.assertIn("dockerfiles: Dockerfile", wf3)
         self.assertIn("branches: [main]", wf3)
 

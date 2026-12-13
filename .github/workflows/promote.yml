@@ -1,6 +1,7 @@
 # Release flow: develop -> (pull request, CI green) -> main -> (this workflow) -> prod.
-# prod is what other repositories run (scan-gate.yml@prod). This fast-forwards prod to main,
-# so prod only ever holds commits that already passed CI on main.
+# prod is the release branch: the release workflow tags its head (v1.2.3, and moves v1), and
+# other repositories run those tags. This fast-forwards prod to main, so prod only ever holds
+# commits that already passed CI on main.
 name: promote main to prod
 
 on:
