@@ -69,17 +69,33 @@ class Helpers(unittest.TestCase):
                 fixer.apply_edits({"files": [{"path": "Dockerfile", "content": "RUN x"}]}, allowed)
 
 
+    def test_find_sources(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "app.py").write_text("print(1)\n")
+            (d / "src").mkdir()
+            (d / "src" / "server.js").write_text("x\n")
+            (d / "README.md").write_text("x\n")
+            for skip in ("node_modules", ".venv", ".redredoak-backup", ".hidden"):
+                (d / skip).mkdir()
+                (d / skip / "lib.py").write_text("x\n")
+            names = [p.relative_to(d).as_posix() for p in fixer.find_sources(d)]
+            self.assertEqual(names, ["app.py", "src/server.js"])
+
+
 class LoopBase(unittest.TestCase):
     """Drive repair() with a scripted model, build and scanner."""
 
     def run_repair(self, model_replies, build_ok, candidate_findings, attempts=3, smokes=None,
-                   rules=False, rules_only=False):
+                   rules=False, rules_only=False, cfg_extra=None, files=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         d = Path(tmp.name)
         (d / "Dockerfile").write_text("FROM debian:12.0\n")
+        for name, text in (files or {}).items():
+            (d / name).write_text(text)
         reports = d / "reports"
-        cfg = {**redredoak.DEFAULTS, "reports_dir": str(reports), "fix_rules": rules}
+        cfg = {**redredoak.DEFAULTS, "reports_dir": str(reports), "fix_rules": rules, **(cfg_extra or {})}
         if rules_only:
             cfg["_rules_only"] = True
         self.picked = []
@@ -181,6 +197,36 @@ class Loop(LoopBase):
         s, d, _ = self.run_repair([bad], [], [], attempts=1)
         self.assertEqual(s["status"], "failed")
         self.assertIn("wasn't given", s["attempts"][0]["error"])
+
+
+class CodeEdits(LoopBase):
+    APP = {"app.py": "from jinja2 import Markup\n"}
+    FIX = {"analysis": "Markup moved to markupsafe",
+           "files": [{"path": "app.py", "content": "from markupsafe import Markup\n"}]}
+
+    def test_code_edit_rejected_by_default(self):
+        s, d, _ = self.run_repair([self.FIX, self.FIX], [], [], attempts=2, files=self.APP)
+        self.assertEqual(s["status"], "failed")
+        self.assertIn("wasn't given", s["attempts"][0]["error"])
+        self.assertEqual((d / "app.py").read_text(), "from jinja2 import Markup\n")
+
+    def test_code_edit_allowed_with_flag(self):
+        s, d, _ = self.run_repair([self.FIX], [True], [[]], attempts=2, files=self.APP,
+                                  cfg_extra={"fix_allow_code": True})
+        self.assertEqual(s["status"], "fixed")
+        self.assertEqual((d / "app.py").read_text(), "from markupsafe import Markup\n")
+        self.assertIn("b/app.py", s["diff"])
+
+    def test_cli_flag_sets_config(self):
+        from types import SimpleNamespace
+        a = SimpleNamespace(dockerfile="Dockerfile", context=None, report_only=False, details=None,
+                            smoke_cmd=None, no_smoke=False, no_rules=False, rules_only=False,
+                            allow_code_edits=True)
+        cfg = dict(redredoak.DEFAULTS)
+        self.assertFalse(cfg["fix_allow_code"])
+        with mock.patch.object(redredoak, "apply_model_args"):
+            fixer.fix_options(a, cfg)
+        self.assertTrue(cfg["fix_allow_code"])
 
 
 class RulesFirst(LoopBase):

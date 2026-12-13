@@ -1,0 +1,14 @@
+{
+  "version-caps": {
+    "why": "pins are ranges with upper caps (urllib3<1.26); the rules never rewrite ranges or caps, so the vulnerable urllib3 stays",
+    "config": {}
+  },
+  "eol-buster": {
+    "why": "Debian 10 (buster) is end of life: the rules can't pick a new release, and their apt upgrade fails because buster's repositories were moved to the archive",
+    "config": {}
+  },
+  "api-break": {
+    "why": "the patched jinja2 (3.1.x) removed Markup/escape, so the rules' bump breaks the app at startup and is reverted; the fix needs a one-line code change",
+    "config": {"fail_on": "MEDIUM", "fix_allow_code": true}
+  }
+}

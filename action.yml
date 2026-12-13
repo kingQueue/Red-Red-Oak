@@ -49,6 +49,11 @@ inputs:
   attempts:
     description: maximum model attempts after the rule-based fixes
     default: "2"
+  allow-code-edits:
+    description: >-
+      let the model also edit application source files (true/false), for fixes that need a code
+      change, such as an API the patched library removed. Review those diffs closely
+    default: "false"
   smoke-cmd:
     description: command that must exit 0 inside the repaired image (empty = its CMD must keep running)
     default: ""
@@ -150,6 +155,7 @@ runs:
         AI_MODEL: ${{ inputs.ai-model }}
         AI_BASE_URL: ${{ inputs.ai-base-url }}
         ATTEMPTS: ${{ inputs.attempts }}
+        ALLOW_CODE: ${{ inputs.allow-code-edits }}
         SMOKE_CMD: ${{ inputs.smoke-cmd }}
         RUNTIME_CHECK: ${{ inputs.runtime-check }}
         SUMMARY: ${{ inputs.job-summary }}
@@ -162,6 +168,7 @@ runs:
           args+=(--attempts "$ATTEMPTS")
           [ -n "$SMOKE_CMD" ] && args+=(--smoke-cmd "$SMOKE_CMD")
           [ "$RUNTIME_CHECK" = false ] && args+=(--no-smoke)
+          [ "$ALLOW_CODE" = true ] && args+=(--allow-code-edits)
           if [ -n "$AI_KEY" ]; then
             case "$AI_PROVIDER" in
               gemini) export GEMINI_API_KEY="$AI_KEY" ;;

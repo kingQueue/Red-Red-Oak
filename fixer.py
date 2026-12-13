@@ -42,6 +42,9 @@ MANIFEST_NAMES = {
 MANIFEST_GLOBS = ("requirements*.txt", "*.csproj")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".redredoak-backup",
              "dist", "build", "target", "vendor"}
+SOURCE_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".ts", ".go", ".rb", ".php", ".java", ".cs",
+                   ".rs", ".kt", ".sh"}
+MAX_SOURCE_FILES = 30
 MAX_FILE_BYTES = 40_000
 MAX_GROUPS = 80
 
@@ -72,7 +75,9 @@ Strategy, in order of preference:
 
 Rules:
 - Keep the application's behaviour: do not change CMD, ENTRYPOINT, EXPOSE, USER, WORKDIR,
-  COPY sources or app code unless a fix requires it.
+  COPY sources or app code unless a fix requires it. When application source files are given,
+  you may edit them only to adapt the code to an API that changed in the patched dependency
+  version (e.g. an import that moved); keep the change minimal and behaviour-preserving.
 - Never use `:latest`. Never invent image tags that are unlikely to exist.
 - Only edit files you were given. Return the COMPLETE new content of every file you change.
 - If a previous attempt failed, read the feedback and do something different.
@@ -116,6 +121,20 @@ def find_manifests(context: Path) -> list[Path]:
                             or any(p.match(g) for g in MANIFEST_GLOBS)):
             if p.stat().st_size <= MAX_FILE_BYTES:
                 out.append(p)
+    return out
+
+
+def find_sources(context: Path) -> list[Path]:
+    """Application source files the model may edit with fix_allow_code (small, shallow ones)."""
+    out: list[Path] = []
+    for p in sorted(context.rglob("*")):
+        rel = p.relative_to(context)
+        if len(rel.parts) > 3 or any(part in SKIP_DIRS or part.startswith(".") for part in rel.parts):
+            continue
+        if p.is_file() and p.suffix.lower() in SOURCE_SUFFIXES and p.stat().st_size <= MAX_FILE_BYTES:
+            out.append(p)
+            if len(out) >= MAX_SOURCE_FILES:
+                break
     return out
 
 
@@ -351,13 +370,16 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
             log("      runtime check: the original image runs; every candidate must too")
 
     allowed: dict[str, Path] = {}
-    for p in [dockerfile, *find_manifests(context)]:
+    code = find_sources(context) if cfg.get("fix_allow_code") else []
+    for p in [dockerfile, *find_manifests(context), *code]:
         try:
             rel = p.relative_to(context).as_posix()
         except ValueError:
             rel = p.name  # Dockerfile outside the context dir
         allowed.setdefault(rel, p)
     dockerfile_rel = next(rel for rel, p in allowed.items() if p == dockerfile)
+    if code:
+        log(f"      application code edits allowed (--allow-code-edits): {len(code)} source file(s)")
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = context / ".redredoak-backup" / stamp
@@ -532,7 +554,9 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
             restore(snapshot)
             feedback = ("Your edit was reverted: the image built, but the application no longer "
                         "starts. Keep dependency versions compatible with each other and with "
-                        "the app's code. Container output:\n" + tail)
+                        "the app's code"
+                        + (" (or adapt the application code to the new API)" if code else "")
+                        + ". Container output:\n" + tail)
             log("      runtime check failed; edit reverted")
             continue
 
@@ -614,6 +638,8 @@ def fix_options(a, cfg) -> tuple[Path, Path]:
         cfg["fix_smoke"] = False
     if getattr(a, "no_rules", False):
         cfg["fix_rules"] = False
+    if getattr(a, "allow_code_edits", False):
+        cfg["fix_allow_code"] = True
     if getattr(a, "rules_only", False):
         cfg["_rules_only"] = True
         cfg["fix_rules"] = True

@@ -53,6 +53,7 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 | `fail-on` | policy (`HIGH`) | lowest blocking severity |
 | `ai-api-key`, `ai-provider`, `ai-model`, `ai-base-url` | none, `gemini` | repair model; `openai` covers any OpenAI-compatible API, also `anthropic` |
 | `attempts`, `smoke-cmd`, `runtime-check` | `2`, none, `true` | repair limits and the "still starts" check |
+| `allow-code-edits` | `false` | let the model also edit app source files, for fixes that need a code change (e.g. an import the patched library removed) |
 | `fail-on-blocked`, `job-summary` | `true`, `true` | |
 
 Outputs: `status` (`pass`, `blocked`, `fixed`, `not-fixed`, `error`), `exit-code` (0/1/2),
@@ -290,8 +291,33 @@ The fixer reads that list from the image and marks those findings. With
 final stage (`RUN python -m pip uninstall -y pip`). Set it to `false` if your app runs pip at
 runtime. Those findings then go on the ignore list instead.
 
-Review the diff before committing: the model edits your Dockerfile and dependency pins, and
-the build runs the steps it wrote.
+**Code edits (`--allow-code-edits`, `fix_allow_code`):** by default the model may only edit the
+Dockerfile and dependency manifests. Some fixes also need a code change, for example jinja2
+3.1 removed `jinja2.Markup` (it moved to markupsafe), so the patched version breaks an app
+that imports it. With this flag the model also gets the app's small source files (up to 30,
+40 KB each, no hidden or vendor folders) and may adapt them to the new API. Off by default.
+
+Review the diff before committing: the model edits your Dockerfile and dependency pins (and,
+with code edits on, your source), and the build runs the steps it wrote.
+
+### What the model is for: the live evaluation
+
+`eval_gemini.py` repairs three fixtures in `tests/gemini/` that the rules can't fix, then
+proves each result by rebuild, runtime check and rescan:
+
+| Case | Why the rules fall short |
+|---|---|
+| `version-caps` | `urllib3>=1.21,<1.26`: the rules never rewrite ranges or caps |
+| `eol-buster` | Debian 10 is end of life: picking a new release is a judgement call, and the rules' `apt-get upgrade` fails on buster's archived repositories |
+| `api-break` | patched jinja2 removed `Markup`/`escape`; the bump breaks the app, so the fix needs a code change (`fix_allow_code`) |
+
+```powershell
+python eval_gemini.py --rules-only    # no key: shows the rules alone don't fix them
+python eval_gemini.py                 # live: needs GEMINI_API_KEY (a few API calls)
+```
+On GitHub, run **model eval** from the Actions tab: the rules-only baseline runs first, then
+the live job waits for approval in the `redredoak-fix` environment and uses its
+`GEMINI_API_KEY`. The report is in the job summary and the `eval-live` artifact.
 
 ## Policy (`redredoak.config.json`)
 
@@ -455,7 +481,8 @@ python test_progress.py
 python test_autopatch.py
 python test_ci.py
 ```
-All offline: no Docker, model or network needed.
+All offline: no Docker, model or network needed. The live model evaluation is separate (see
+above).
 
 ## License
 
