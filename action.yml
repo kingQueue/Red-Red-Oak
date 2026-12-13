@@ -48,7 +48,7 @@ inputs:
     default: ""
   attempts:
     description: maximum model attempts after the rule-based fixes
-    default: "2"
+    default: "4"
   allow-code-edits:
     description: >-
       let the model also edit application source files (true/false), for fixes that need a code

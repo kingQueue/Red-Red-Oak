@@ -11,6 +11,8 @@ from and the lowest version that fixes it. Most repairs are then mechanical:
   * Python tools shipped by the base image (setuptools, wheel, pip): upgrade them in a RUN step
   * copies vendored inside pip: uninstall pip after the last `pip install` (policy
     fix_remove_pip_at_runtime)
+  * copies vendored inside setuptools (setuptools/_vendor): upgrade setuptools to its newest
+    release, which re-vendors fixed copies
 
 `plan()` is a pure function: it returns the new file contents and a note per change. The caller
 (fixer.repair) builds, runs and rescans the result exactly like a model's proposal, and reverts it
@@ -141,6 +143,52 @@ def _final_chain(stages: list[dict]) -> list[dict]:
     return chain
 
 
+# an unquoted requirement with < or > in a shell command: the shell reads the `>` as a
+# redirect, drops the version floor and writes a junk file (e.g. `=26.2.0`) into the image
+_SPEC = re.compile(r"""(?<![\S'"])([A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,.-]+\])?"""
+                   r"""(?:\s*(?:[<>]=?|[=!~]=)\s*\d[A-Za-z0-9.*+!-]*)*\s*[<>]=?\s*\d[A-Za-z0-9.*+!-]*"""
+                   r"""(?:,(?:[<>]=?|[=!~]=)\d[A-Za-z0-9.*+!-]*)*)(?![\S'"])""")
+_PIP_CMD = re.compile(r"\bpip3?\s+install\b|\bpython3?(?:\.\d+)?\s+-m\s+pip\s+install\b", re.I)
+
+
+def quote_pip_specs(text: str) -> tuple[str, list[str]]:
+    """Single-quote unquoted `pkg>=1.2` style requirements in the pip install commands of RUN
+    steps (continuation lines included). Returns (new text, the specifiers that were quoted)."""
+    lines = text.splitlines(keepends=True)
+    fixed: list[str] = []
+    in_run = in_pip = False
+
+    def quote(mm):
+        fixed.append(mm.group(1))
+        return f"'{mm.group(1)}'"
+
+    for i, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        if not in_run:
+            in_run = bool(re.match(r"\s*RUN\b", body, re.I))
+            in_pip = False
+        if in_run:
+            pos, out = 0, []
+            # split the line into shell commands at && || ; | and treat each on its own
+            for part in re.split(r"(&&|\|\||;|\|)", body):
+                if part in ("&&", "||", ";", "|"):
+                    in_pip = False
+                    out.append(part)
+                    continue
+                m = _PIP_CMD.search(part)
+                if m:
+                    in_pip = True
+                    part = part[:m.end()] + _SPEC.sub(quote, part[m.end():])
+                elif in_pip:
+                    part = _SPEC.sub(quote, part)
+                out.append(part)
+            body = "".join(out)
+            lines[i] = body + line[len(line.rstrip("\r\n")):]
+            if not body.rstrip().endswith("\\"):
+                in_run = in_pip = False
+    return "".join(lines), fixed
+
+
 def patch_dockerfile(text: str, causes: list[dict], family: str, remove_pip: bool,
                      stages: list[dict]) -> tuple[str, list[str]]:
     if not stages:
@@ -186,10 +234,15 @@ def patch_dockerfile(text: str, causes: list[dict], family: str, remove_pip: boo
                 and name in PY_BASE_TOOLS and not (uninstall_pip and name == "pip"):
             if name not in tools or _vgt(c["fix_to"], tools[name]):
                 tools[name] = c["fix_to"]
+    st_vendored = sorted({c["package"] for c in causes if c["kind"] == "setuptools-vendored"})
+    if st_vendored:
+        tools.setdefault("setuptools", "")  # newest release: it re-vendors fixed copies
     if tools:
-        reqs = " ".join(f'"{n}>={v}"' for n, v in sorted(tools.items()))
+        reqs = " ".join(f'"{n}>={v}"' if v else f'"{n}"' for n, v in sorted(tools.items()))
         inserts_after_from.append(f"RUN pip install --no-cache-dir --upgrade {reqs}")
-        notes.append("upgraded base-image Python tools: " + ", ".join(f"{n}>={v}" for n, v in sorted(tools.items())))
+        notes.append("upgraded base-image Python tools: " + ", ".join(
+            f"{n}>={v}" if v else f"{n} (newest)" for n, v in sorted(tools.items()))
+            + (f" (setuptools re-vendors fixed {', '.join(st_vendored)})" if st_vendored else ""))
 
     # 4. pip's vendored copies: uninstall pip after the last pip install of the final stage
     uninstall_at = None

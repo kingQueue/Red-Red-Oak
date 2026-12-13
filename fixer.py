@@ -71,6 +71,10 @@ Strategy, in order of preference:
    Keep the file's pinning style: an exact pin (==) stays an exact pin, at the new version.
    Tools shipped by the base image (pip, setuptools, wheel, npm): upgrade them in a RUN step,
    e.g. `RUN pip install --no-cache-dir --upgrade pip setuptools wheel`.
+   Findings under setuptools/_vendor/ are setuptools' own bundled copies: upgrade setuptools to
+   its newest release (no version cap); upgrading the package by name does not touch them.
+   In shell commands always quote version specifiers: pip install 'pkg>=1.2' (unquoted, the
+   shell reads `>` as a redirect and the version floor is lost).
 4. Multi-stage builds: only the final stage ships; fix that stage (and its base).
 
 Rules:
@@ -253,7 +257,9 @@ def build_prompt(image: str, osi: dict, files: dict[str, str], groups: list[dict
 
 # --------------------------------------------------------------------------- apply / build
 
-def apply_edits(proposal: dict, allowed: dict[str, Path]) -> list[str]:
+def apply_edits(proposal: dict, allowed: dict[str, Path], notes: list[str] | None = None) -> list[str]:
+    """Write the model's files. Dockerfiles get unquoted pip specifiers quoted first
+    (`pip install x>=1` makes the shell redirect to a file named `=1`)."""
     changed = []
     for f in proposal.get("files") or []:
         path, content = f.get("path", ""), f.get("content", "")
@@ -265,6 +271,10 @@ def apply_edits(proposal: dict, allowed: dict[str, Path]) -> list[str]:
         if target.name.lower().startswith("dockerfile") or path == "Dockerfile":
             if not re.search(r"(?im)^\s*FROM\s+\S+", content):
                 raise ScanError(f"model's {path} has no FROM line")
+            content, quoted = autopatch.quote_pip_specs(content)
+            if quoted and notes is not None:
+                notes.append(f"quoted pip specifier(s) in {path} so the shell doesn't read `>` as "
+                             "a redirect: " + ", ".join(quoted))
         if not content.endswith("\n"):
             content += "\n"
         if target.read_text(encoding="utf-8") != content:
@@ -521,7 +531,12 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         try:
             proposal = ask_model(cfg, model, prompt)
             rec["analysis"] = proposal.get("analysis", "")
-            changed = apply_edits(proposal, allowed)
+            fixups: list[str] = []
+            changed = apply_edits(proposal, allowed, fixups)
+            for fx in fixups:
+                log(f"      fixed up: {fx}")
+            if fixups:
+                rec["fixups"] = fixups
         except (ScanError, json.JSONDecodeError) as e:
             rec["error"] = str(e)
             attempts.append(rec)

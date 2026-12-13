@@ -93,6 +93,9 @@ class Analyze(unittest.TestCase):
                     path="x/idna-2.10.dist-info/METADATA"),
             finding("CVE-5", "setuptools", "70.3.0", "78.1.1", "sha256:b1", klass="language",
                     ptype="python-pkg"),
+            finding("CVE-6", "jaraco.context", "5.3.0", "6.1.0", "sha256:b1", klass="language",
+                    ptype="python-pkg", path="usr/local/lib/python3.11/site-packages/setuptools/"
+                                             "_vendor/jaraco.context-5.3.0.dist-info/METADATA"),
         ]
         rp = d / "report.json"
         rp.write_text(json.dumps({"schema": 2, "history": HISTORY, "findings": self.blocking}))
@@ -123,11 +126,14 @@ class Analyze(unittest.TestCase):
         self.assertEqual(c["setuptools"]["kind"], "pip-vendored")
         self.assertEqual(a["by_origin"]["base image"], 2)
         self.assertEqual(a["by_origin"]["your Dockerfile"], 2)
-        self.assertEqual(a["by_origin"]["pip (vendored)"], 1)
+        self.assertEqual(c["jaraco.context"]["kind"], "setuptools-vendored")
+        self.assertIn("pip install --upgrade setuptools", c["jaraco.context"]["action"])
+        self.assertEqual(a["by_origin"]["pip (vendored)"], 2)
         plan = "\n".join(a["plan"])
         self.assertIn("requirements.txt: raise requests>=2.31.0", plan)
         self.assertIn("idna>=3.7", plan)
         self.assertIn("pip uninstall -y pip", plan)
+        self.assertIn("vendored inside setuptools", plan)
 
     def test_report_text_and_save(self):
         a = self.run_analyze()

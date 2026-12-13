@@ -266,7 +266,13 @@ def analyze(scan_result: dict, cfg: dict, dockerfile: Path | None = None,
         bundled = fixer.is_pip_bundled({"pkg_class": g["class"], "pkg_type": g["type"],
                                         "path": g["path"], "package": g["package"],
                                         "installed": g["installed"]}, vendored)
-        if bundled:
+        if g["class"] == "language" and "/setuptools/_vendor/" in "/" + (g["path"] or ""):
+            kind = "setuptools-vendored"
+            cause = "vendored inside setuptools (setuptools/_vendor), not installed by your app"
+            action = ("upgrade setuptools to its newest release in the final stage, which vendors "
+                      "fixed copies (`pip install --upgrade setuptools`); upgrading "
+                      f"{g['package']} itself does not touch this copy")
+        elif bundled:
             kind = "pip-vendored"
             cause = "vendored inside pip (pip/_vendor), not installed by your app"
             action = ("remove pip from the final stage (`RUN python -m pip uninstall -y pip`, after "
@@ -315,7 +321,7 @@ def analyze(scan_result: dict, cfg: dict, dockerfile: Path | None = None,
 
     by_origin = {"base image": 0, "your Dockerfile": 0, "pip (vendored)": 0, "unknown layer": 0}
     for c in causes:
-        k = ("pip (vendored)" if c["kind"] == "pip-vendored" else
+        k = ("pip (vendored)" if c["kind"] in ("pip-vendored", "setuptools-vendored") else
              "base image" if c["layer"] and c["layer"]["origin"] == "base" else
              "your Dockerfile" if c["layer"] and c["layer"]["origin"] == "dockerfile" else
              "unknown layer")
@@ -378,6 +384,9 @@ def fix_plan(causes: list[dict], osi: dict, base_ref: str, family: str) -> list[
     if base_l:
         plan.append("Tools shipped by the base image: upgrade " + ", ".join(
             dict.fromkeys(f"{c['package']}>={c['fix_to']}" for c in base_l)) + " in a RUN step.")
+    if any(c["kind"] == "setuptools-vendored" for c in causes):
+        plan.append("Copies vendored inside setuptools: upgrade setuptools to its newest release "
+                    "in the final stage (`pip install --upgrade setuptools`).")
     if any(c["kind"] == "pip-vendored" for c in causes):
         plan.append("pip's vendored copies: uninstall pip in the final stage after the last "
                     "pip install (`RUN python -m pip uninstall -y pip`).")

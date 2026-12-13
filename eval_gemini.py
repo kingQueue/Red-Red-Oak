@@ -99,7 +99,7 @@ def run_case(name: str, case: dict, a, work: Path) -> dict:
         "status": s["status"], "rules": rules.get("result"), "rules_notes": rules.get("notes", []),
         "rules_left": rules.get("left", []), "model": s.get("model"),
         "attempts": [{k: x.get(k) for k in ("attempt", "by", "error", "blocking", "fixed",
-                                            "introduced", "eol", "analysis")}
+                                            "introduced", "eol", "analysis", "fixups")}
                      for x in s.get("attempts", [])],
         "original_blocking": s.get("original_blocking"), "remaining": len(s.get("remaining", [])),
         "runtime_check": s.get("runtime_check"), "diff": s.get("diff", ""),
@@ -128,6 +128,8 @@ def markdown(results: list[dict], a) -> str:
                                      f"{x.get('introduced')} introduced"
                                      + (", OS still EOL" if x.get("eol") else ""))
             out.append(f"- **{who}**: {res}" + (f" — {x['analysis'][:300]}" if x.get("analysis") else ""))
+            for fx in x.get("fixups") or []:
+                out.append(f"  - fixed up by Red Red Oak: {fx}")
         if r.get("diff"):
             out += ["", "<details><summary>Kept diff (verified by rebuild + runtime check + rescan)</summary>",
                     "", "```diff", r["diff"].rstrip(), "```", "</details>"]

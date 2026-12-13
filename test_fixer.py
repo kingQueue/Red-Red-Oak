@@ -61,6 +61,12 @@ class Helpers(unittest.TestCase):
             self.assertEqual(changed, ["requirements.txt"])
             self.assertEqual((d / "requirements.txt").read_text(), "requests==2.32.3\n")
 
+            notes = []
+            fixer.apply_edits({"files": [{"path": "Dockerfile", "content":
+                "FROM python:3.11-slim\nRUN pip install --upgrade setuptools>=83.0.0\n"}]}, allowed, notes)
+            self.assertIn("'setuptools>=83.0.0'", (d / "Dockerfile").read_text())
+            self.assertIn("setuptools>=83.0.0", notes[0])
+
             with self.assertRaises(redredoak.ScanError):  # not a given file
                 fixer.apply_edits({"files": [{"path": "app.py", "content": "x"}]}, allowed)
             with self.assertRaises(redredoak.ScanError):  # path escape
