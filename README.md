@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/kingQueue/Red-Red-Oak/main/assets/logo-512.png" alt="Red Red Oak logo" width="160">
+</p>
+
 # Red Red Oak
 
 ```
