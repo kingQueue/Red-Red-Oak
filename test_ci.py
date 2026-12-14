@@ -132,5 +132,17 @@ class ModelEval(unittest.TestCase):
             self.assertEqual(eval_gemini.main(["--provider", "gemini", "--require-key"]), 2)
 
 
+class MarketplaceMetadata(unittest.TestCase):
+    """GitHub Marketplace rejects an action.yml whose description is 125 characters or more."""
+
+    def test_action_description_fits_the_marketplace(self):
+        import re
+        text = (Path(__file__).parent / "action.yml").read_text(encoding="utf-8")
+        m = re.search(r'^description:\s*"([^"\n]+)"\s*$', text, re.M)
+        self.assertIsNotNone(m, "keep the description on one double-quoted line")
+        self.assertLess(len(m.group(1)), 125)
+        self.assertRegex(text, r"(?m)^branding:\n  icon: \S+\n  color: \S+")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

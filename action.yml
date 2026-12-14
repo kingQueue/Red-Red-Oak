@@ -1,8 +1,5 @@
 name: Red Red Oak Container Scan
-description: >-
-  Scan a Docker image with Trivy, explain where each vulnerability comes from, and optionally
-  repair it: rule-based fixes first, an AI model only for what they can't fix, every edit
-  rebuilt and rescanned. Runs on the runner; no scanning service.
+description: "Scan Docker images with Trivy, trace each vulnerability to its source and fix it: rules first, then AI, every fix rescanned."
 author: kingQueue
 branding:
   icon: shield
