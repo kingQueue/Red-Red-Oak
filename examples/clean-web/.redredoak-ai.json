@@ -1,0 +1,6 @@
+{
+  "fail_on": "LOW",
+  "models": [
+    {"name": "gpt-4o-2024-08-06", "provider": "openai", "version": "2024-08-06", "data": ["support questions"]}
+  ]
+}

@@ -1,0 +1,7 @@
+flask
+flask-cors
+requests
+pyjwt
+pyyaml
+openai==2.6.0
+transformers==4.57.1

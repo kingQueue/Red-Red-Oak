@@ -63,10 +63,13 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 | `ai-audit-path`, `ai-manifest` | `.`, `.redredoak-ai.json` there | folder to audit, policy file |
 | `ai-changed-from` | PR base / commit before the push | ref for the eval gate and prompt growth; `none` turns them off |
 | `ai-fail-on`, `ai-osv` | manifest (`HIGH`), `true` | lowest blocking AI-audit severity; OSV malicious-package lookup |
+| `owasp-pr-comment`, `github-token` | `false`, `github.token` | also post the [OWASP report](#owasp-report-the-secondary-report) as a pull-request comment (needs `pull-requests: write`) |
 
 Outputs: `status` (`pass`, `blocked`, `fixed`, `not-fixed`, `error`), `exit-code` (0/1/2),
 `image`, `changed-files`, `reports-dir` (JSON reports, worth uploading as an artifact), and for
-the AI audit `ai-status`, `ai-findings`, `ai-blocking`, `ai-sarif`.
+the AI audit `ai-status`, `ai-findings`, `ai-blocking`, `ai-sarif`, plus the OWASP report:
+`owasp-status` (`pass`/`fail`), `owasp-failing` (e.g. `A05:2025,LLM01:2026`), `owasp-report` (Markdown)
+and `owasp-html`.
 
 ```yaml
 - uses: actions/checkout@v5
@@ -74,11 +77,19 @@ the AI audit `ai-status`, `ai-findings`, `ai-blocking`, `ai-sarif`.
   id: audit
   with:
     mode: ai-audit                # LLM/agent code + dependency check; no image needed
+    owasp-pr-comment: true        # optional: the OWASP report as a PR comment
 - uses: github/codeql-action/upload-sarif@v3   # optional: findings in the Security tab
   if: always()
   with:
     sarif_file: ${{ steps.audit.outputs.ai-sarif }}
+- uses: actions/upload-artifact@v4             # optional: keep owasp-report.html and the JSON reports
+  if: always()
+  with:
+    name: ai-audit
+    path: ${{ runner.temp }}/redredoak-reports/
 ```
+
+(For the PR comment, give the job `permissions: { contents: read, pull-requests: write }`.)
 
 For the eval gate on pull requests, check out with `fetch-depth: 0` (or let the action fetch the
 base commit) and run your eval suite before this step so it can find a fresh results file.
@@ -375,6 +386,34 @@ codes: 0 pass, 1 blocked (a finding at or above `fail_on`), 2 error. Reports: `a
 | `AI014` model-inventory | compliance | models in use that the manifest's `models` list does not declare (or no inventory at all) | MEDIUM / LOW |
 | `SC001` malicious-package | supply chain | dependencies with a known malicious or hijacked release: OSV.dev `MAL-*` advisories (OpenSSF Malicious Packages) plus a bundled list of incidents (event-stream, ua-parser-js, coa/rc, node-ipc, colors/faker, the 2025 chalk/debug hijack, nx "s1ngularity", Shai-Hulud, ultralytics, num2words, torchtriton, ctx, known typosquats). Gives the safe version and alternative libraries | CRITICAL / HIGH / MEDIUM |
 | `SC002` typosquat | supply chain | a dependency one typo or look-alike letter from a popular package (`reqeusts`, `numpi`) | MEDIUM |
+| `AI015` improper-output-handling | security | model output passed to a shell, SQL, HTML/template, file path, URL or dynamic import | HIGH |
+| `AI016` vector-store-access | security | vector-store queries and retrievers with no tenant/permission filter; request data embedded unchecked | LOW / MEDIUM |
+| `AI017` unbounded-output | cost | model calls with no `max_tokens` / `max_output_tokens` | LOW |
+| `AI018` hidden-context-exposure | security | system prompts, conversations or retrieved context returned by a route or written to logs | MEDIUM / LOW |
+
+Application-security rules (the OWASP Top 10 side, Python and JS/TS, plus Dockerfiles, shell scripts,
+GitHub workflows and YAML/JSON/TOML configs):
+
+| Rule | Catches | Default severity |
+|---|---|---|
+| `WEB001` broken-access-control | POST/PUT/PATCH/DELETE routes (Flask, FastAPI, DRF) with no auth decorator, dependency or permission check | MEDIUM |
+| `WEB002` path-traversal | request data used as a file path (`open`, `send_file`, `os.path.join`, ...) | HIGH |
+| `WEB003` ssrf | request data used as the URL of an outbound request | HIGH |
+| `WEB004` security-misconfiguration | `debug=True`, `DEBUG = True`, `ALLOWED_HOSTS = ['*']`, wildcard CORS (HIGH with credentials), `pull_request_target` | MEDIUM / HIGH |
+| `WEB005` weak-cryptography | MD5/SHA-1 (HIGH for passwords), DES/RC4/Blowfish, ECB mode, `random`/`Math.random` for tokens | MEDIUM / HIGH |
+| `WEB006` tls-verification-disabled | `verify=False`, unverified SSL contexts, `rejectUnauthorized: false` | HIGH |
+| `WEB007` hardcoded-secret | passwords, keys and tokens hard-coded in code or config (masked in reports) | CRITICAL |
+| `WEB008` sql-injection | SQL built with f-strings, `+`, `%` or `.format` (HIGH when request data reaches it) | HIGH / MEDIUM |
+| `WEB009` command-injection | `os.system`/`popen`, `shell=True` and `child_process.exec` with built commands | HIGH |
+| `WEB010` code-injection | `eval`/`exec`/`new Function` of non-literal data | HIGH / MEDIUM |
+| `WEB011` xss-template-injection | `render_template_string` of variable data, `Markup`/`mark_safe`, `autoescape=False`, `innerHTML`, `dangerouslySetInnerHTML` | HIGH / MEDIUM |
+| `WEB012` authentication-weakness | `jwt.decode` without verification / with `none` / with no algorithm list; insecure cookie flags | HIGH / MEDIUM |
+| `WEB013` unsafe-deserialization | `pickle`, `yaml.load` without SafeLoader, `torch.load` without `weights_only=True`, `joblib`, `node-serialize` | HIGH / MEDIUM |
+| `WEB014` untrusted-code-fetch | `curl \| sh`, `trust_remote_code=True`, `from_pretrained` with no `revision`, third-party actions not pinned to a SHA | HIGH / MEDIUM / LOW |
+| `WEB015` sensitive-data-in-logs | passwords, tokens and personal data in log or print calls | MEDIUM |
+| `WEB016` exception-handling | security checks that return True on error (fail open), swallowed exceptions | HIGH / LOW |
+| `WEB017` unpinned-dependency | dependencies with no version (`*`/`latest` in npm) and no lockfile | LOW / MEDIUM |
+| `WEB018` missing-rate-limit | login/token and model-backed routes with no rate limiting | LOW |
 
 The supply-chain rules read `requirements*.txt`, `pyproject.toml`, `Pipfile.lock`, `poetry.lock`,
 `uv.lock`, `package.json`, `package-lock.json` and `yarn.lock`. A pinned bad release is CRITICAL;
@@ -388,6 +427,51 @@ CRITICAL SC001 malicious-package      web/package.json:8
          alternatives: Node.js built-in stream APIs, through2
          fix: pin 3.3.5, or drop it (unmaintained)
 ```
+
+### OWASP report (the secondary report)
+
+Every run also writes an OWASP report next to the main one: `owasp-report.md`, `owasp-report.html`
+(a standalone page) and `owasp-report.json`. It maps every finding to the
+[OWASP Top 10:2025](https://owasp.org/Top10/2025/) and the
+[OWASP Top 10 for LLM Applications 2026](https://genai.owasp.org/llm-top-10/), and gives each of the 20
+categories a verdict: **FAIL** (a finding at or above `fail_on`), **WARN** (lower findings) or
+**PASS**, with the rules behind it, the top findings and the manual checks that static analysis
+can't do. In the action it is the second section of the job summary, the `owasp-*` outputs, and
+optionally a pull-request comment that is updated in place on every push. The CLI prints the
+same matrix at the end of the text report. Findings also carry `owasp` tags in `ai-audit.json`
+and in SARIF (`OWASP-A05:2025`).
+
+| OWASP Top 10:2025 | Rules |
+|---|---|
+| A01 Broken Access Control | WEB001, WEB002, WEB003 (SSRF), AI002 |
+| A02 Security Misconfiguration | WEB004, WEB006, WEB012 |
+| A03 Software Supply Chain Failures | SC001, SC002, WEB014, WEB017, and the container scan (Trivy) when it runs in the same job |
+| A04 Cryptographic Failures | WEB005, WEB006, WEB007 |
+| A05 Injection | WEB008, WEB009, WEB010, WEB011, AI001, AI015 |
+| A06 Insecure Design | WEB018, AI005, AI002 |
+| A07 Authentication Failures | WEB012, WEB007, WEB018 |
+| A08 Software or Data Integrity Failures | WEB013, WEB014, AI004 |
+| A09 Security Logging and Alerting Failures | AI013, WEB015 |
+| A10 Mishandling of Exceptional Conditions | WEB016, AI009 |
+
+| OWASP Top 10 for LLM Applications 2026 | Rules |
+|---|---|
+| LLM01 Prompt Injection | AI001, AI004 |
+| LLM02 Sensitive Information Disclosure | AI003, AI012, WEB007, WEB015 |
+| LLM03 Excessive Agency | AI002, AI005, AI013 |
+| LLM04 Supply Chain | SC001, SC002, WEB014, WEB017, AI007, AI014, container scan |
+| LLM05 Data and Model Poisoning | WEB013, WEB014, AI016 |
+| LLM06 Unbounded Consumption | AI005, AI010, AI011, AI017, WEB018 |
+| LLM07 Misinformation | AI006, AI008 |
+| LLM08 Hidden Context Exposure | AI018, AI003 |
+| LLM09 Vector and Embedding Weaknesses | AI016 |
+| LLM10 Improper Output Handling | AI015, AI008 |
+
+A PASS means none of these static checks found anything, not that the category is secure: some
+categories (insecure design, access control in business logic, misinformation) mostly need design
+review and testing, which is why every category lists its manual checks.
+`examples/vulnerable-web` and `examples/vulnerable-agent` together fail all 20 categories;
+`examples/clean-web` and `examples/clean-agent` pass all 20.
 
 **The manifest (`.redredoak-ai.json`)** at the audited root holds the policy, the tool
 allowlist, the model inventory and the eval gate. Everything is optional:
@@ -425,8 +509,9 @@ allowlist, the model inventory and the eval gate. Everything is optional:
 - Test files (`tests/`, `test_*.py`, `*.spec.ts`, ...) only get the secrets check unless you pass
   `--include-tests`.
 
-`examples/vulnerable-agent` trips every rule (`AI006` and `AI010` need a diff) and
-`examples/clean-agent` shows the safe pattern for each one and passes with no findings.
+`examples/vulnerable-agent` and `examples/vulnerable-web` trip every rule (`AI006` and `AI010` need
+a diff), and `examples/clean-agent` and `examples/clean-web` show the safe pattern for each one and
+pass with no findings.
 
 **Limits.** These are static heuristics: they follow data within a function (and module
 constants), not across modules, and the JavaScript checks are pattern-based. They catch the
@@ -595,6 +680,7 @@ python test_progress.py
 python test_autopatch.py
 python test_ci.py
 python test_aiaudit.py
+python test_owasp.py
 ```
 All offline: no Docker, model or network needed. The live model evaluation is separate (see
 above).

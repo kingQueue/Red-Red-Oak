@@ -67,6 +67,7 @@ args=("$HERE/aiaudit.py" "${AUDIT_PATH:-.}" --out "$REPORTS" --json)
 [ -n "${AI_FAIL_ON:-}" ] && args+=(--fail-on "$AI_FAIL_ON")
 [ "${OSV:-true}" = false ] && args+=(--offline)
 [ "${SUMMARY:-true}" = true ] && args+=(--summary)
+[ -n "${CONTAINER_STATUS:-}" ] && args+=(--container-status "$CONTAINER_STATUS")
 
 python3 "${args[@]}" > "$REPORTS/ai-audit.stdout.json"
 rc=$?
@@ -80,6 +81,10 @@ except (OSError, ValueError):
     sys.exit(0)
 print(f"AI audit: {r['status'].upper()} - {len(r['findings'])} finding(s), {r['blocking']} blocking "
       f"(fail on {r['fail_on']}), {r['files_scanned']} file(s); OSV {r.get('supply_chain', {}).get('osv', 'off')}")
+o = r.get("owasp") or {}
+for s in o.get("standards", []):
+    print(f"{s['title']}: fail {', '.join(s['fail']) or '-'} | warn {', '.join(s['warn']) or '-'} | "
+          f"pass {len(s['pass'])}/10")
 import os
 level = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning", "LOW": "notice"}
 base = os.path.abspath(os.environ.get("AUDIT_PATH") or ".")
@@ -96,17 +101,27 @@ for n in r.get("notes", []):
     print(f"note: {n}")
 PY
 case "$rc" in 0) status=pass ;; 1) status=blocked ;; *) status=error ;; esac
-read -r findings blocking < <(python3 -c '
+read -r findings blocking owasp_status owasp_failing < <(python3 -c '
 import json,sys
 try:
-    r=json.load(open(sys.argv[1])); print(len(r["findings"]), r["blocking"])
+    r=json.load(open(sys.argv[1])); o=r.get("owasp") or {}
+    print(len(r["findings"]), r["blocking"], o.get("status", "none"), ",".join(o.get("failing", [])) or "-")
 except Exception:
-    print(0, 0)' "$REPORTS/ai-audit.stdout.json")
+    print(0, 0, "none", "-")' "$REPORTS/ai-audit.stdout.json")
+[ "$owasp_failing" = - ] && owasp_failing=""
+if [ "${OWASP_PR_COMMENT:-false}" = true ] && [ -f "$REPORTS/owasp-report.md" ]; then
+  python3 "$HERE/pr_comment.py" "$REPORTS" || true
+fi
 {
   echo "rc=$rc"
   echo "status=$status"
   echo "findings=$findings"
   echo "blocking=$blocking"
   echo "sarif=$REPORTS/ai-audit.sarif"
+  echo "owasp-status=$owasp_status"
+  echo "owasp-failing=$owasp_failing"
+  echo "owasp-report=$REPORTS/owasp-report.md"
+  echo "owasp-html=$REPORTS/owasp-report.html"
+  echo "owasp-json=$REPORTS/owasp-report.json"
 } >> "$GITHUB_OUTPUT"
 exit 0

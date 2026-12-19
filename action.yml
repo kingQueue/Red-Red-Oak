@@ -88,6 +88,14 @@ inputs:
   ai-osv:
     description: look dependencies up in OSV's malicious-package data (true/false; false = bundled list only)
     default: "true"
+  owasp-pr-comment:
+    description: >-
+      also post the OWASP report as a pull-request comment, updated on each run (true/false).
+      The job needs permissions: pull-requests: write
+    default: "false"
+  github-token:
+    description: token for the pull-request comment
+    default: ${{ github.token }}
 
 outputs:
   status:
@@ -108,6 +116,18 @@ outputs:
   ai-sarif:
     description: SARIF file of the AI audit, for github/codeql-action/upload-sarif
     value: ${{ steps.ai.outputs.sarif }}
+  owasp-status:
+    description: "OWASP report result: pass or fail (fail = a category has a blocking finding)"
+    value: ${{ steps.ai.outputs.owasp-status }}
+  owasp-failing:
+    description: comma list of failing OWASP categories, e.g. A05:2025,LLM01:2026
+    value: ${{ steps.ai.outputs.owasp-failing }}
+  owasp-report:
+    description: the OWASP report as Markdown (OWASP Top 10:2025 and Top 10 for LLM Applications 2026)
+    value: ${{ steps.ai.outputs.owasp-report }}
+  owasp-html:
+    description: the OWASP report as a standalone HTML page
+    value: ${{ steps.ai.outputs.owasp-html }}
   image:
     description: the image that was scanned (and, after a verified fix, retagged)
     value: ${{ steps.prep.outputs.image }}
@@ -254,6 +274,9 @@ runs:
         OSV: ${{ inputs.ai-osv }}
         SUMMARY: ${{ inputs.job-summary }}
         REPORTS: ${{ steps.prep.outputs.reports }}
+        CONTAINER_STATUS: ${{ steps.run.outputs.status }}
+        OWASP_PR_COMMENT: ${{ inputs.owasp-pr-comment }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
       run: bash "$GITHUB_ACTION_PATH/ai_audit_step.sh"
 
     - name: Result

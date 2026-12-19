@@ -29,7 +29,10 @@ import supplychain
 HERE = Path(__file__).resolve().parent
 VULN = HERE / "examples" / "vulnerable-agent"
 CLEAN = HERE / "examples" / "clean-agent"
+VULN_WEB = HERE / "examples" / "vulnerable-web"
+CLEAN_WEB = HERE / "examples" / "clean-web"
 ALL_RULES = set(aiaudit.RULES)
+AGENT_RULES = {r for r in ALL_RULES if r.startswith("SC") or r in {f"AI{i:03d}" for i in range(1, 15)}}
 HAS_GIT = shutil.which("git") is not None
 
 
@@ -762,7 +765,7 @@ class Functional(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stderr)
         r = json.loads(p.stdout)
         fired = {f["rule"] for f in r["findings"]}
-        self.assertEqual(fired, ALL_RULES - {"AI006", "AI010"})  # those two need a diff (next test)
+        self.assertLessEqual(AGENT_RULES - {"AI006", "AI010"}, fired)  # those two need a diff (next test)
         self.assertEqual(r["status"], "blocked")
         for name in ("ai-audit.json", "ai-inventory.json", "ai-audit.sarif"):
             self.assertTrue((self.out / name).exists(), name)
@@ -779,7 +782,7 @@ class Functional(unittest.TestCase):
         p = cli(str(repo), "--offline", "--json", "--changed-from", "HEAD", "--out", str(self.out / "r"))
         self.assertEqual(p.returncode, 1, p.stderr)
         r = json.loads(p.stdout)
-        self.assertEqual({f["rule"] for f in r["findings"]}, ALL_RULES)
+        self.assertLessEqual(AGENT_RULES, {f["rule"] for f in r["findings"]})
         self.assertEqual(r["changed_prompt_files"], ["prompts/system_prompt.txt"])
 
     def test_clean_agent_passes_with_no_findings(self):

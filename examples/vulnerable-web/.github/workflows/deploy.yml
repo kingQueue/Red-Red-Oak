@@ -1,0 +1,9 @@
+# DELIBERATELY UNSAFE demo for `redredoak ai-audit`.
+name: deploy
+on: push
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: someone/deploy-action@main

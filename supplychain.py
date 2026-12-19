@@ -505,6 +505,17 @@ def check(root: Path, auditor, use_osv: bool = True, lookup=None) -> dict:
                    "typosquats use names like this", f"if you meant `{real}`, install that instead",
                    [real], "typosquat")
 
+    for d in deps:  # WEB017: nothing pins it (a lockfile in the same folder would have removed it)
+        if d["lock"] or d["version"] or (d["file"], d["line"], d["key"]) in hits:
+            continue
+        spec = (d["spec"] or "").strip()
+        if d["eco"] == "npm" and spec in ("", "*", "latest", "x", "next"):
+            auditor.add("WEB017", d["file"], d["line"], f"`{d['name']}` accepts any version ({spec or 'empty'}) "
+                        "and no lockfile pins it", "MEDIUM")
+        elif d["eco"] == "PyPI" and not spec:
+            auditor.add("WEB017", d["file"], d["line"], f"`{d['name']}` has no version pin and no lockfile",
+                        "LOW")
+
     for h in hits.values():
         d = h["dep"]
         rule = "SC002" if h["sources"] == {"typosquat"} else "SC001"

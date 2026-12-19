@@ -30,6 +30,7 @@ jobs:
           python test_autopatch.py
           python test_ci.py
           python test_aiaudit.py
+          python test_owasp.py
 
   scan-demo:
     needs: tests
@@ -122,6 +123,37 @@ jobs:
           mode: ai-audit
           ai-audit-path: examples/clean-agent
           ai-changed-from: none
+      - name: vulnerable web app must fail the OWASP report
+        id: web
+        uses: ./
+        with:
+          mode: ai-audit
+          ai-audit-path: examples/vulnerable-web
+          ai-changed-from: none
+          fail-on-blocked: "false"
+      - name: clean web app must pass every OWASP category
+        id: cleanweb
+        uses: ./
+        with:
+          mode: ai-audit
+          ai-audit-path: examples/clean-web
+          ai-changed-from: none
+      - name: Check the OWASP outputs
+        env:
+          W_OWASP: ${{ steps.web.outputs.owasp-status }}
+          W_FAILING: ${{ steps.web.outputs.owasp-failing }}
+          W_HTML: ${{ steps.web.outputs.owasp-html }}
+          W_MD: ${{ steps.web.outputs.owasp-report }}
+          C_OWASP: ${{ steps.cleanweb.outputs.owasp-status }}
+          C_N: ${{ steps.cleanweb.outputs.ai-findings }}
+        run: |
+          echo "vulnerable web: $W_OWASP ($W_FAILING); clean web: $C_OWASP, $C_N findings"
+          [ "$W_OWASP" = fail ] || { echo "::error::vulnerable web should fail the OWASP report"; exit 1; }
+          for c in A01:2025 A02:2025 A04:2025 A05:2025 A08:2025 LLM10:2026; do
+            case ",$W_FAILING," in *",$c,"*) ;; *) echo "::error::$c should fail on the vulnerable web app"; exit 1;; esac
+          done
+          [ "$C_OWASP" = pass ] && [ "$C_N" = 0 ] || { echo "::error::clean web should pass with 0 findings"; exit 1; }
+          grep -q "<!DOCTYPE html>" "$W_HTML" && grep -q "OWASP Top 10:2025" "$W_MD" || { echo "::error::OWASP report files missing"; exit 1; }
       - name: Check the outputs and the OSV lookup
         env:
           V_STATUS: ${{ steps.vuln.outputs.status }}

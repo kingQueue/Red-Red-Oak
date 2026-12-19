@@ -1,0 +1,3 @@
+# DELIBERATELY UNSAFE demo for `redredoak ai-audit`.
+debug: true
+database_password: "Pr0d-DB-pass-2026"

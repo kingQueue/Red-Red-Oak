@@ -9,7 +9,9 @@ patterns. Nothing is executed and no model is contacted. The supply-chain rules 
 supplychain.py) look dependencies up in OSV's malicious-package data when the network allows,
 and always in a bundled list of known incidents.
 
-Rules (AI001-AI014, SC001-SC002) are listed in RULES below and in the README. Policy, the tool
+Rules (AI001-AI018, WEB001-WEB018, SC001-SC002) are listed in RULES below, appsec.py and the
+README; owasp.py maps them to the OWASP Top 10:2025 and the OWASP Top 10 for LLM Applications 2026
+and writes the secondary OWASP report. Policy, the tool
 allowlist, the model inventory and the eval gate live in .redredoak-ai.json at the audited root.
 
 Standard library only. Exit codes: 0 = passed, 1 = blocked (a finding at or above fail_on),
@@ -166,12 +168,38 @@ USER_PARAM_RE = re.compile(
     r"search_results?|results?|context|observation|tool_output|tool_result|web_\w*|untrusted\w*|"
     r"payload|request_data|retrieved\w*|snippets?)$", re.I)
 SOURCE_CALL_RE = re.compile(
-    r"(^input$|(^|\.)(requests|httpx|aiohttp|urllib3?)\.|urlopen$|\.similarity_search\w*$|"
+    r"(^input$|(^|\.)(requests|httpx|aiohttp|urllib3?|session|client)\.(get|post|put|patch|request|fetch)$|urlopen$|\.similarity_search\w*$|"
     r"\.max_marginal_relevance_search$|\.a?get_relevant_documents$|^retriever\.|\.retrieve$|"
     r"(^|\.)(web_search|search_web|fetch_url|fetch_page|scrape\w*|crawl\w*|browse\w*|read_url|"
     r"get_page|run_tool|call_tool|execute_tool|invoke_tool)$|^sys\.stdin|\.recv$|\.get_text$|"
     r"BeautifulSoup$|\.(text_input|text_area|chat_input)$|read_email|get_message)")
-SOURCE_ROOTS = {"request", "req", "event", "flask"}
+SOURCE_ROOTS = {"request", "req", "flask"}
+REQUEST_ATTRS = {"args", "form", "json", "values", "data", "files", "cookies", "headers", "body",
+                 "query", "params", "GET", "POST", "query_params", "path_params", "get_json",
+                 "stream", "get_data", "view_args", "url", "full_path", "query_string"}
+EVENT_KEYS = {"body", "queryStringParameters", "pathParameters", "headers", "multiValueQueryStringParameters"}
+
+
+def _request_data(n) -> bool:
+    """request.args[...], req.body.x, event["body"]: data that came from the client."""
+    chain = []
+    while isinstance(n, (ast.Attribute, ast.Subscript, ast.Call)):
+        if isinstance(n, ast.Attribute):
+            chain.append(n.attr)
+            n = n.value
+        elif isinstance(n, ast.Subscript):
+            chain.append(n.slice.value if isinstance(n.slice, ast.Constant) else None)
+            n = n.value
+        else:
+            n = n.func
+    if not isinstance(n, ast.Name) or not chain:
+        return False
+    first = chain[-1]
+    if n.id == "flask" and len(chain) > 1:
+        return chain[-1] == "request" and chain[-2] in REQUEST_ATTRS
+    if n.id in ("request", "req"):
+        return first in REQUEST_ATTRS
+    return n.id == "event" and first in EVENT_KEYS
 SANITIZER_RE = re.compile(r"(sanitiz|escape|delimit|quote_untrusted|wrap_untrusted|fence|redact|"
                           r"strip_injection|guard|bleach|clean_input|spotlight|xml_wrap|tag_wrap)", re.I)
 DELIM_RE = re.compile(r"(</[A-Za-z_][\w:.-]*\s*>|```|\"\"\"|'''|<<<|>>>|"
@@ -467,6 +495,42 @@ def _is_redactor(n) -> bool:
     return isinstance(n, ast.Call) and bool(REDACT_RE.search(dotted(n.func)))
 
 
+ROUTE_DECOR_RE = re.compile(r"(^|\.)(route|get|post|put|patch|delete|api_route|websocket|api_view|action)$")
+ROUTE_RECV_RE = re.compile(r"(app|bp|blueprint|router|api|server|web|routes|ns|application)$", re.I)
+
+
+def route_info(node) -> dict | None:
+    """{"path", "methods"} when `node` is a web route handler (Flask, FastAPI, Django REST, ...)."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    for d in node.decorator_list:
+        f = d.func if isinstance(d, ast.Call) else d
+        name = _clean(dotted(f))
+        m = ROUTE_DECOR_RE.search(name)
+        if not m:
+            continue
+        recv = name.rsplit(".", 1)[0] if "." in name else ""
+        if m.group(2) not in ("api_view", "action") and not ROUTE_RECV_RE.search(recv.split(".")[-1] or "-"):
+            continue
+        path = ""
+        if isinstance(d, ast.Call) and d.args and isinstance(d.args[0], ast.Constant):
+            path = str(d.args[0].value)
+        methods = set()
+        verb = m.group(2)
+        if verb in ("get", "post", "put", "patch", "delete"):
+            methods.add(verb.upper())
+        if isinstance(d, ast.Call):
+            for k in d.keywords:
+                if k.arg == "methods" and isinstance(k.value, (ast.List, ast.Tuple, ast.Set)):
+                    methods |= {str(e.value).upper() for e in k.value.elts if isinstance(e, ast.Constant)}
+            if verb == "api_view" and d.args and isinstance(d.args[0], (ast.List, ast.Tuple)):
+                methods |= {str(e.value).upper() for e in d.args[0].elts if isinstance(e, ast.Constant)}
+        if not methods:
+            methods = {"GET"}
+        return {"path": path, "methods": sorted(methods)}
+    return None
+
+
 class PyFile:
     def __init__(self, auditor: "Auditor", rel: str, text: str, tree: ast.Module):
         self.a, self.rel, self.text, self.tree = auditor, rel, text, tree
@@ -479,6 +543,7 @@ class PyFile:
         self._build(tree, None)
         self.funcs = {n.name: n for n in ast.walk(tree)
                       if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        self.route_scopes = {id(s) for s in self.scopes if route_info(s.node)}
         self.local_llm = bool(re.search(r"base_url\s*=\s*['\"]https?://(localhost|127\.0\.0\.1|0\.0\.0\.0|"
                                         r"host\.docker\.internal)", text))
         self.calls: list[tuple[ast.Call, Scope]] = [
@@ -556,34 +621,37 @@ class PyFile:
     def param_taint(self, name: str) -> bool:
         return bool(USER_PARAM_RE.match(name))
 
-    def tainted(self, e, scope: Scope, depth=0, seen=None) -> bool:
+    def tainted(self, e, scope: Scope, depth=0, seen=None, mode="llm", sanitizer=SANITIZER_RE) -> bool:
+        """Does `e` carry untrusted data? mode "llm": user-ish parameter names count (question,
+        document, ...); mode "web": only route parameters and request/network sources count."""
         seen = set() if seen is None else seen
-        for n in walk_skip(e, _is_sanitizer):
+        skip = (lambda n: isinstance(n, ast.Call) and bool(sanitizer.search(dotted(n.func))))
+        for n in walk_skip(e, skip):
             if isinstance(n, ast.Call):
                 if SOURCE_CALL_RE.search(_clean(dotted(n.func))):
                     return True
             elif isinstance(n, (ast.Attribute, ast.Subscript)):
-                root = _clean(dotted(n)).split(".")[0]
-                if root in SOURCE_ROOTS or (isinstance(n, ast.Attribute) and n.attr == "page_content"):
+                if _request_data(n) or (isinstance(n, ast.Attribute) and n.attr == "page_content"):
                     return True
             elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
-                if self.name_tainted(n.id, scope, depth, seen):
+                if self.name_tainted(n.id, scope, depth, seen, mode, sanitizer):
                     return True
         return False
 
-    def name_tainted(self, name, scope, depth, seen) -> bool:
+    def name_tainted(self, name, scope, depth, seen, mode="llm", sanitizer=SANITIZER_RE) -> bool:
         vals, s, is_param = scope.lookup(name)
         if s is None:
             return False
-        key = (id(s), name)
+        p_taint = is_param and (id(s) in self.route_scopes or
+                                (mode == "llm" and self.param_taint(name)))
+        key = (id(s), name, mode)
         if key in seen or depth > 6:
-            return is_param and self.param_taint(name)
+            return p_taint
         seen.add(key)
         if vals:
-            return any(self.tainted(v, s, depth + 1, seen) for v in vals) or \
-                (is_param and self.param_taint(name) and any(
-                    isinstance(x, ast.Name) and x.id == name for v in vals for x in ast.walk(v)))
-        return is_param and self.param_taint(name)
+            return any(self.tainted(v, s, depth + 1, seen, mode, sanitizer) for v in vals) or \
+                (p_taint and any(isinstance(x, ast.Name) and x.id == name for v in vals for x in ast.walk(v)))
+        return p_taint
 
     def is_interpolation(self, e, scope) -> bool:
         if isinstance(e, ast.JoinedStr):
@@ -1125,8 +1193,10 @@ PROMPT_CHANGE_RE = re.compile(r"(prompt|system|instruction|messages|model\s*[=:]
 # --------------------------------------------------------------------------- auditor
 
 class Auditor:
-    def __init__(self, root: Path, cfg: dict, changed_from: str | None = None, osv_lookup=None):
+    def __init__(self, root: Path, cfg: dict, changed_from: str | None = None, osv_lookup=None,
+                 container: str | None = None):
         self.root, self.cfg, self.changed_from = root, cfg, changed_from
+        self.container = container
         self.osv_lookup = osv_lookup
         self.findings: list[dict] = []
         self.prompts: list[dict] = []
@@ -1142,7 +1212,8 @@ class Auditor:
     def add(self, rule, file, line, message, severity):
         self.findings.append({"rule": rule, "name": RULES[rule][1], "category": RULES[rule][0],
                               "severity": severity, "file": file, "line": int(line or 1),
-                              "message": message, "fix": RULES[rule][3]})
+                              "message": message, "fix": RULES[rule][3],
+                              "owasp": owasp.tags_for(rule)})
 
     def model_use(self, model, rel, line, is_test):
         m = self.models.setdefault(model, {"name": model, "provider": provider_of(model),
@@ -1193,10 +1264,12 @@ class Auditor:
         n = 0
         for rel, p in self.iter_files():
             ext = p.suffix.lower()
+            infra = (p.name.startswith(("Dockerfile", "Containerfile")) or ext in (".sh", ".bash")
+                     or p.name.endswith(".Dockerfile"))
             kind = ("py" if ext in CODE_PY else "js" if ext in CODE_JS else
                     "prompt" if is_prompt_file(rel) else
                     "config" if ext in CONFIG_EXT and p.name not in LOCK_NAMES and p.name != MANIFEST_NAME
-                    else None)
+                    else "infra" if infra else None)
             if kind is None:
                 continue
             try:
@@ -1211,15 +1284,21 @@ class Auditor:
                 except (SyntaxError, ValueError) as e:
                     self.notes.append(f"{rel}: not parsed ({e.__class__.__name__}); skipped")
                     continue
-                PyFile(self, rel, text, tree).check()
+                pf = PyFile(self, rel, text, tree)
+                pf.check()
+                appsec.check_python(pf)
             elif kind == "js":
                 check_js(self, rel, text)
+                appsec.check_js(self, rel, text)
+            elif kind == "infra":
+                appsec.check_text(self, rel, text)
             elif kind == "prompt":
                 check_prompt_file(self, rel, text)
                 if p.suffix.lower() in CONFIG_EXT:
                     check_config(self, rel, text)
             else:
                 check_config(self, rel, text)
+                appsec.check_text(self, rel, text)
         self.files_scanned = n
         self.finish_tools()
         self.finish_models()
@@ -1229,7 +1308,7 @@ class Auditor:
             import supplychain
             self.supply = supplychain.check(self.root, self, use_osv=self.cfg.get("osv", True),
                                             lookup=self.osv_lookup)
-        return self.result()
+        return self.finish()
 
     # ---- whole-repo rules
 
@@ -1275,7 +1354,7 @@ class Auditor:
         floating_extra = [x.lower() for x in self.cfg.get("floating_models", [])]
         prod = {k: v for k, v in self.models.items() if not v["test_only"] or self.cfg["include_tests"]}
         for model, info in sorted(prod.items()):
-            first = info["uses"][0]
+            first = next((u for u in info["uses"] if not is_test_path(u["file"])), info["uses"][0])
             if FLOATING_RE.search(model) or model.lower() in floating_extra:
                 self.add("AI007", first["file"], first["line"], f"model `{model}` is a floating alias; "
                          "pin an exact version", "MEDIUM")
@@ -1286,7 +1365,8 @@ class Auditor:
                 self.add("AI014", first["file"], first["line"], f"model `{model}` is used but not declared "
                          "in the model inventory", "MEDIUM")
         if declared is None and prod:
-            first = next(iter(sorted(prod.values(), key=lambda v: v["name"])))["uses"][0]
+            uses = [u for v in sorted(prod.values(), key=lambda v: v["name"]) for u in v["uses"]]
+            first = next((u for u in uses if not is_test_path(u["file"])), uses[0])
             self.add("AI014", first["file"], first["line"], f"{len(prod)} model(s) in use and no model "
                      "inventory (\"models\" in .redredoak-ai.json); ai-inventory.json lists them", "LOW")
 
@@ -1448,8 +1528,13 @@ class Auditor:
                        "approval": t["gated"], "audit_log": t["logged"]} for t in self.tools.values()],
             "prompts": self.prompts, "changed_from": self.changed_from,
             "changed_prompt_files": getattr(self, "changed_prompts", []),
-            "supply_chain": self.supply, "notes": self.notes,
+            "supply_chain": self.supply, "notes": self.notes, "owasp": None,
         }
+
+    def finish(self) -> dict:
+        r = self.result()
+        r["owasp"] = owasp.build(r, self.container)
+        return r
 
 
 MODEL_STR = re.compile(r"""['"]((?:gpt|claude|gemini|o[1-9]|llama|mistral|qwen|deepseek)[\w.:@/-]*)['"]""")
@@ -1481,12 +1566,13 @@ def load_manifest(root: Path, path: str | None = None) -> dict:
     return cfg
 
 
-def audit(root, manifest: dict | None = None, changed_from: str | None = None, osv_lookup=None) -> dict:
+def audit(root, manifest: dict | None = None, changed_from: str | None = None, osv_lookup=None,
+          container: str | None = None) -> dict:
     root = Path(root).resolve()
     cfg = manifest if manifest is not None else load_manifest(root)
     for k, v in DEFAULTS.items():
         cfg.setdefault(k, v)
-    return Auditor(root, cfg, changed_from, osv_lookup).run()
+    return Auditor(root, cfg, changed_from, osv_lookup, container).run()
 
 
 # --------------------------------------------------------------------------- output
@@ -1514,19 +1600,34 @@ def format_text(r: dict, verbose: bool = False) -> str:
         out.append(f"\n{len(r['suppressed'])} finding(s) suppressed (inline comments / ignore list)")
     for n in r["notes"]:
         out.append(f"note: {n}")
+    if r.get("owasp"):
+        out.append("\n" + format_owasp(r["owasp"]))
+    return "\n".join(out)
+
+
+def format_owasp(rep: dict) -> str:
+    out = [f"OWASP report: {'FAIL' if rep['failing'] else 'PASS'}"
+           + (f" (failing: {', '.join(rep['failing'])})" if rep["failing"] else "")]
+    for s in rep["standards"]:
+        out.append(f"  {s['title']}: {len(s['fail'])} fail, {len(s['warn'])} warn, {len(s['pass'])} pass")
+        for c in s["categories"]:
+            out.append(f"    {c['status'].upper():<4} {c['id']:<11} {c['name']:<42} {c['findings']:>3} finding(s)"
+                       f"  [{c['coverage']}]")
     return "\n".join(out)
 
 
 def to_sarif(r: dict) -> dict:
     level = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning", "LOW": "note"}
     rules = [{"id": rid, "name": name, "shortDescription": {"text": title}, "help": {"text": fix},
-              "properties": {"category": cat, "tags": ["security" if cat in ("security", "supply-chain") else cat]}}
+              "properties": {"category": cat, "tags": ["security" if cat in ("security", "supply-chain") else cat]
+                             + ["OWASP-" + t for t in owasp.tags_for(rid)]}}
              for rid, (cat, name, title, fix) in RULES.items()]
     results = []
     for f in r["findings"]:
         msg = f["message"] + (f" Alternatives: {', '.join(f['alternatives'])}." if f.get("alternatives") else "")
         results.append({"ruleId": f["rule"], "level": level[f["severity"]], "message": {"text": msg},
-                        "properties": {"severity": f["severity"]},
+                        "properties": {"severity": f["severity"],
+                                       "tags": ["OWASP-" + t for t in f.get("owasp", [])]},
                         "locations": [{"physicalLocation": {"artifactLocation": {"uri": f["file"]},
                                                             "region": {"startLine": max(1, f["line"])}}}]})
     return {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0",
@@ -1567,6 +1668,13 @@ def write_reports(r: dict, out_dir: Path) -> dict[str, Path]:
                                               "models": r["inventory"], "tools": r["tools"]},
                                              indent=2), encoding="utf-8")
     paths["sarif"].write_text(json.dumps(to_sarif(r), indent=2), encoding="utf-8")
+    if r.get("owasp"):
+        paths["owasp_md"] = out_dir / "owasp-report.md"
+        paths["owasp_html"] = out_dir / "owasp-report.html"
+        paths["owasp_json"] = out_dir / "owasp-report.json"
+        paths["owasp_md"].write_text(owasp.to_markdown(r["owasp"], "#"), encoding="utf-8")
+        paths["owasp_html"].write_text(owasp.to_html(r["owasp"]), encoding="utf-8")
+        paths["owasp_json"].write_text(owasp.to_json(r["owasp"]), encoding="utf-8")
     return paths
 
 
@@ -1585,6 +1693,9 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--summary", action="store_true",
                    help="write a Markdown summary to $GITHUB_STEP_SUMMARY (or stdout)")
     p.add_argument("--json", action="store_true", help="print the JSON report instead of text")
+    p.add_argument("--container-status", metavar="STATUS",
+                   help="result of the container scan (pass, blocked, fixed, not-fixed) for A03/LLM04 of the "
+                        "OWASP report")
     p.add_argument("-v", "--verbose", action="store_true")
 
 
@@ -1603,7 +1714,7 @@ def cmd_ai_audit(a, cfg: dict | None = None) -> int:
             m["supply_chain"] = False
         if a.offline:
             m["osv"] = False
-        r = audit(root, m, a.changed_from)
+        r = audit(root, m, a.changed_from, container=getattr(a, "container_status", None))
     except AuditError as e:
         print(f"[ERROR] {e}", file=sys.stderr)
         return 2
@@ -1620,7 +1731,7 @@ def cmd_ai_audit(a, cfg: dict | None = None) -> int:
         Path(a.sarif).parent.mkdir(parents=True, exist_ok=True)
         Path(a.sarif).write_text(paths["sarif"].read_text(encoding="utf-8"), encoding="utf-8")
     if a.summary:
-        md = to_markdown(r)
+        md = to_markdown(r) + ("\n" + owasp.to_markdown(r["owasp"]) if r.get("owasp") else "")
         target = os.environ.get("GITHUB_STEP_SUMMARY")
         if target:
             with open(target, "a", encoding="utf-8") as fh:
@@ -1632,7 +1743,17 @@ def cmd_ai_audit(a, cfg: dict | None = None) -> int:
     else:
         print(format_text(r, a.verbose))
         print(f"\nreports: {paths['report']}  {paths['inventory']}  {paths['sarif']}")
+        if "owasp_md" in paths:
+            print(f"OWASP report: {paths['owasp_md']}  {paths['owasp_html']}  {paths['owasp_json']}")
     return 1 if r["blocking"] else 0
+
+
+if __name__ == "__main__":  # appsec/owasp `import aiaudit`: make that this module
+    sys.modules.setdefault("aiaudit", sys.modules[__name__])
+import appsec  # noqa: E402
+import owasp  # noqa: E402
+
+RULES.update(appsec.RULES)
 
 
 def main(argv: list[str] | None = None) -> int:
