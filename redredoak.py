@@ -799,6 +799,12 @@ def main(argv: list[str] | None = None) -> int:
     ci.add_argument("--force", action="store_true", help="replace an existing workflow file")
     ci.set_defaults(fn=cmd_ci_init)
 
+    aa = sub.add_parser("ai-audit", help="static audit of LLM/agent code (prompt injection, tool "
+                        "permissions, secrets in prompts, eval gate, ...) plus malicious/typosquat "
+                        "dependency checks; no Docker needed")
+    __import__("aiaudit").add_arguments(aa)
+    aa.set_defaults(fn=lambda a, cfg: __import__("aiaudit").cmd_ai_audit(a, {**cfg, "reports_dir": str(reports_dir(cfg))}))
+
     sub.add_parser("db-update", help="download the vulnerability databases").set_defaults(fn=cmd_db_update)
     sub.add_parser("doctor", help="check Docker, the engine and the config").set_defaults(fn=cmd_doctor)
 

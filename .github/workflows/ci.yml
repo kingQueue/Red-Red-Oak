@@ -1,4 +1,5 @@
-# CI for Red Red Oak itself: unit tests, then a real scan of the vulnerable demo image.
+# CI for Red Red Oak itself: unit tests, a real scan of the vulnerable demo image, and the AI audit
+# (action mode ai-audit) on the vulnerable and clean agent demos, with the live OSV lookup.
 # Runs on every push and pull request to develop, main and prod.
 name: CI
 
@@ -28,6 +29,7 @@ jobs:
           python test_progress.py
           python test_autopatch.py
           python test_ci.py
+          python test_aiaudit.py
 
   scan-demo:
     needs: tests
@@ -96,5 +98,59 @@ jobs:
         if: always()
         with:
           name: action-reports
+          path: ${{ runner.temp }}/redredoak-reports/
+          retention-days: 7
+
+  ai-audit:
+    # The AI audit as other repositories run it: action mode ai-audit, OSV lookup on.
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: vulnerable agent must be blocked
+        id: vuln
+        uses: ./
+        with:
+          mode: ai-audit
+          ai-audit-path: examples/vulnerable-agent
+          ai-changed-from: none
+          fail-on-blocked: "false"
+      - name: clean agent must pass
+        id: clean
+        uses: ./
+        with:
+          mode: ai-audit
+          ai-audit-path: examples/clean-agent
+          ai-changed-from: none
+      - name: Check the outputs and the OSV lookup
+        env:
+          V_STATUS: ${{ steps.vuln.outputs.status }}
+          V_RC: ${{ steps.vuln.outputs.exit-code }}
+          V_AI: ${{ steps.vuln.outputs.ai-status }}
+          V_N: ${{ steps.vuln.outputs.ai-findings }}
+          V_SARIF: ${{ steps.vuln.outputs.ai-sarif }}
+          C_STATUS: ${{ steps.clean.outputs.ai-status }}
+          C_N: ${{ steps.clean.outputs.ai-findings }}
+        run: |
+          echo "vulnerable: $V_STATUS/$V_AI ($V_RC), $V_N findings; clean: $C_STATUS, $C_N findings"
+          [ "$V_STATUS" = blocked ] && [ "$V_AI" = blocked ] && [ "$V_RC" = 1 ] || { echo "::error::vulnerable agent should be blocked"; exit 1; }
+          [ "$V_N" -ge 20 ] || { echo "::error::expected 20+ findings on the vulnerable agent"; exit 1; }
+          [ "$C_STATUS" = pass ] && [ "$C_N" = 0 ] || { echo "::error::clean agent should pass with 0 findings"; exit 1; }
+          python3 - "$V_SARIF" <<'PY'
+          import json, sys
+          s = json.load(open(sys.argv[1]))
+          rules = {r["ruleId"] for r in s["runs"][0]["results"]}
+          print("rules fired:", sorted(rules))
+          missing = {"AI001", "AI002", "AI003", "AI004", "AI005", "AI007", "AI008", "AI009", "AI011",
+                     "AI012", "AI013", "AI014", "SC001", "SC002"} - rules
+          assert not missing, missing
+          r = json.load(open(sys.argv[1].replace("ai-audit.sarif", "ai-audit.json")))
+          print("OSV:", r["supply_chain"]["osv"])
+          assert r["supply_chain"]["osv"] == "ok", "OSV should be reachable from GitHub's runners"
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai-audit-reports
           path: ${{ runner.temp }}/redredoak-reports/
           retention-days: 7

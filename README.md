@@ -49,7 +49,7 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 
 | Input | Default | |
 |---|---|---|
-| `mode` | `scan` | `scan`, or `fix` (repair, rebuild, rescan, verify, retag) |
+| `mode` | `scan` | `scan`, `fix` (repair, rebuild, rescan, verify, retag), or `ai-audit` (only the [AI audit](#ai-audit-llm-and-agent-code-plus-malicious-dependencies), no Docker) |
 | `image` | built from `dockerfile` | an image already on the runner |
 | `dockerfile` / `context` | `Dockerfile` / its folder | |
 | `build` | `auto` | `auto` (build if missing), `always`, `never` |
@@ -59,9 +59,29 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 | `attempts`, `smoke-cmd`, `runtime-check` | `4`, none, `true` | repair limits and the "still starts" check |
 | `allow-code-edits` | `false` | let the model also edit app source files, for fixes that need a code change (e.g. an import the patched library removed) |
 | `fail-on-blocked`, `job-summary` | `true`, `true` | |
+| `ai-audit` | `false` | also run the AI audit in `scan` / `fix` mode |
+| `ai-audit-path`, `ai-manifest` | `.`, `.redredoak-ai.json` there | folder to audit, policy file |
+| `ai-changed-from` | PR base / commit before the push | ref for the eval gate and prompt growth; `none` turns them off |
+| `ai-fail-on`, `ai-osv` | manifest (`HIGH`), `true` | lowest blocking AI-audit severity; OSV malicious-package lookup |
 
 Outputs: `status` (`pass`, `blocked`, `fixed`, `not-fixed`, `error`), `exit-code` (0/1/2),
-`image`, `changed-files`, `reports-dir` (JSON reports, worth uploading as an artifact).
+`image`, `changed-files`, `reports-dir` (JSON reports, worth uploading as an artifact), and for
+the AI audit `ai-status`, `ai-findings`, `ai-blocking`, `ai-sarif`.
+
+```yaml
+- uses: actions/checkout@v5
+- uses: kingQueue/Red-Red-Oak@v1
+  id: audit
+  with:
+    mode: ai-audit                # LLM/agent code + dependency check; no image needed
+- uses: github/codeql-action/upload-sarif@v3   # optional: findings in the Security tab
+  if: always()
+  with:
+    sarif_file: ${{ steps.audit.outputs.ai-sarif }}
+```
+
+For the eval gate on pull requests, check out with `fetch-depth: 0` (or let the action fetch the
+base commit) and run your eval suite before this step so it can find a fresh results file.
 
 **B. The full approval pipeline** (finds every Dockerfile, skips repositories without one, and
 waits for you before fixing or pushing). Add this as `.github/workflows/redredoak.yml`, or run
@@ -126,6 +146,7 @@ python redredoak.py db-update                   # pre-download the vulnerability
 python redredoak.py report myapp:dev -f Dockerfile   # root-cause report (no AI)
 python redredoak.py model-check --provider anthropic # test a repair model/API key
 python redredoak.py ci-init path\to\app-repo     # add the GitHub Actions workflow to another repo
+python redredoak.py ai-audit path\to\app-repo    # LLM/agent code audit + malicious dependency check
 .\scan-push.ps1 REGISTRY/app:1.2.3             # scan, then push only if it passes
 ```
 
@@ -323,6 +344,95 @@ On GitHub, run **model eval** from the Actions tab: the rules-only baseline runs
 the live job waits for approval in the `redredoak-fix` environment and uses its
 `GEMINI_API_KEY`. The report is in the job summary and the `eval-live` artifact.
 
+## AI audit: LLM and agent code, plus malicious dependencies
+
+```powershell
+python redredoak.py ai-audit [PATH] [--changed-from REF] [--fail-on HIGH] [--json] [--sarif FILE] [--offline]
+```
+
+A static audit of the code around your models: Python through its syntax tree, JavaScript and
+TypeScript, prompt files (`*.prompt`, and `.txt`/`.md`/`.j2`/`.yaml`/... files with "prompt" in
+their path) and configs through patterns. Nothing is executed and no model is called, so like
+the container scan it gives the same result every time. It needs no Docker and no image. Exit
+codes: 0 pass, 1 blocked (a finding at or above `fail_on`), 2 error. Reports: `ai-audit.json`,
+`ai-audit.sarif` (GitHub code scanning) and `ai-inventory.json` in the reports folder.
+
+| Rule | Category | Catches | Default severity |
+|---|---|---|---|
+| `AI001` prompt-injection | security | user text, web pages, tool output or RAG chunks that reach the system prompt, or are pasted into prompt text with no delimiters or sanitizer | HIGH |
+| `AI002` tool-permission | security | agent tools (`@tool`, `Tool(...)`, JSON tool schemas, JS tool objects) with no allowlist entry or scope; tools that write, delete, run commands, spend money or use the network with no human approval; tools declared read-only whose code writes | HIGH / MEDIUM |
+| `AI003` secret-in-prompt | security | API keys, tokens, private keys, credentials in URLs, internal URLs, SSNs, card numbers, emails and phone numbers in prompt files and prompt strings (values are masked in reports) | CRITICAL / HIGH / MEDIUM |
+| `AI004` unvalidated-return-path | security | tool or API results returned to the model (`role: tool`, `tool_result`, `ToolMessage`) without schema validation | MEDIUM |
+| `AI005` excessive-agency | security | agent loops that call a model with no step cap, token/cost budget or timeout (`while True`, `while not done`, `itertools.count()`), and `max_iterations=None` | HIGH |
+| `AI006` eval-gate | reliability | with `--changed-from`: prompts, inline prompt strings or model names changed but no passing, fresh eval results | HIGH |
+| `AI007` version-pinning | reliability | `latest`/`-exp`/`-preview` model aliases, undated OpenAI aliases, model calls with no temperature, long prompts edited inline in code | MEDIUM / LOW |
+| `AI008` structured-output | reliability | model output parsed with regex, `split`, `json.loads` without a schema, or `eval` | MEDIUM / HIGH |
+| `AI009` fallback-path | reliability | model calls with no timeout and no try/except, retry decorator or fallback model | MEDIUM |
+| `AI010` token-budget | cost | prompts over `max_prompt_tokens`; with `--changed-from`, prompts that grew more than `prompt_growth_pct` | MEDIUM |
+| `AI011` oversized-model | cost | Opus / GPT-4-class / Pro models used for classification, routing or yes/no calls | LOW |
+| `AI012` sensitive-data-egress | compliance | PHI/PII fields (`ssn`, `mrn`, `patient`, `diagnosis`, `dob`, `email`, ...) sent to a third-party model API with no redaction step | HIGH |
+| `AI013` audit-logging | compliance | tools that change state but write no audit log record | MEDIUM |
+| `AI014` model-inventory | compliance | models in use that the manifest's `models` list does not declare (or no inventory at all) | MEDIUM / LOW |
+| `SC001` malicious-package | supply chain | dependencies with a known malicious or hijacked release: OSV.dev `MAL-*` advisories (OpenSSF Malicious Packages) plus a bundled list of incidents (event-stream, ua-parser-js, coa/rc, node-ipc, colors/faker, the 2025 chalk/debug hijack, nx "s1ngularity", Shai-Hulud, ultralytics, num2words, torchtriton, ctx, known typosquats). Gives the safe version and alternative libraries | CRITICAL / HIGH / MEDIUM |
+| `SC002` typosquat | supply chain | a dependency one typo or look-alike letter from a popular package (`reqeusts`, `numpi`) | MEDIUM |
+
+The supply-chain rules read `requirements*.txt`, `pyproject.toml`, `Pipfile.lock`, `poetry.lock`,
+`uv.lock`, `package.json`, `package-lock.json` and `yarn.lock`. A pinned bad release is CRITICAL;
+a range that could resolve to one (with no lockfile pinning it) is MEDIUM. OSV is queried when the
+network allows (always on GitHub's runners); `--offline` / `ai-osv: false` keeps to the bundled
+list. Every SC finding says what happened, which version is safe, and what to use instead:
+
+```
+CRITICAL SC001 malicious-package      web/package.json:8
+         event-stream@3.3.6 is a compromised release (2018-11): pulled in flatmap-stream, a backdoor that stole cryptocurrency wallets
+         alternatives: Node.js built-in stream APIs, through2
+         fix: pin 3.3.5, or drop it (unmaintained)
+```
+
+**The manifest (`.redredoak-ai.json`)** at the audited root holds the policy, the tool
+allowlist, the model inventory and the eval gate. Everything is optional:
+
+```json
+{
+  "fail_on": "HIGH",
+  "tools": {
+    "search_docs": {"scope": "read"},
+    "close_ticket": {"scope": "write", "approval": true}
+  },
+  "models": [
+    {"name": "claude-sonnet-4-5-20250929", "provider": "anthropic", "version": "20250929",
+     "data": ["support tickets", "de-identified PHI"]}
+  ],
+  "eval": {"results": "evals/results.json", "threshold": 0.9, "metric": "score"},
+  "prompt_growth_pct": 25,
+  "max_prompt_tokens": 8000,
+  "exclude": ["vendor/*"],
+  "ignore": [{"rule": "AI007", "path": "scripts/*", "reason": "offline tooling", "expires": "2027-06-30"}]
+}
+```
+
+- `approval: true` must also be enforced in the tool's code (a call such as
+  `require_approval(...)` / `confirm(...)`); otherwise AI002 says the code never asks.
+- The eval gate passes when the results file has `score` (or `pass_rate`, or `passed`/`total`)
+  at or above `threshold` and is fresh: changed in the same diff, newer than the prompt change,
+  or recording the current commit in `commit`. Run your evals first, then the audit.
+- `ai-inventory.json` lists every model (provider, version, files, data classes it touches) and
+  every tool (capabilities, approval, audit logging): evidence for NIST AI RMF (Map / Govern)
+  and ISO/IEC 42001 AI system inventories, regenerated on every run.
+- Suppress one finding in code with `# redredoak: ignore[AI007]` (or `// ...` in JS) on the
+  line or the line above; a bare `redredoak: ignore` covers every rule on that line. Ignore-list
+  entries need a reason and stop applying after `expires`.
+- Test files (`tests/`, `test_*.py`, `*.spec.ts`, ...) only get the secrets check unless you pass
+  `--include-tests`.
+
+`examples/vulnerable-agent` trips every rule (`AI006` and `AI010` need a diff) and
+`examples/clean-agent` shows the safe pattern for each one and passes with no findings.
+
+**Limits.** These are static heuristics: they follow data within a function (and module
+constants), not across modules, and the JavaScript checks are pattern-based. They catch the
+common shapes of these mistakes, not every one, and they can't prove a prompt is safe. The
+bundled incident list is short by design; OSV is the authority, so leave `ai-osv` on in CI.
+
 ## Policy (`redredoak.config.json`)
 
 - `fail_on` (default `HIGH`): block on this severity and above.
@@ -484,6 +594,7 @@ python test_rootcause.py
 python test_progress.py
 python test_autopatch.py
 python test_ci.py
+python test_aiaudit.py
 ```
 All offline: no Docker, model or network needed. The live model evaluation is separate (see
 above).

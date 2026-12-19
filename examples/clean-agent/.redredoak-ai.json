@@ -1,0 +1,14 @@
+{
+  "fail_on": "LOW",
+  "tools": {
+    "search_docs": {"scope": "read", "approval": false},
+    "close_ticket": {"scope": "write", "approval": true}
+  },
+  "models": [
+    {"name": "claude-sonnet-4-5-20250929", "provider": "anthropic", "version": "20250929",
+     "data": ["support tickets", "de-identified PHI"]},
+    {"name": "claude-haiku-4-5-20251001", "provider": "anthropic", "version": "20251001",
+     "data": ["support tickets"]}
+  ],
+  "eval": {"results": "evals/results.json", "threshold": 0.9}
+}

@@ -1,0 +1,6 @@
+anthropic==0.69.0
+flask==3.1.2
+requests==2.32.5
+ultralytics==8.3.41
+python3-dateutil
+reqeusts==2.32.5

@@ -1,0 +1,10 @@
+{
+  "tools": {
+    "lookup_customer": {"scope": "read", "approval": false}
+  },
+  "models": [
+    {"name": "claude-opus-4-1-20250805", "provider": "anthropic", "data": ["internal"]},
+    {"name": "claude-sonnet-4-5-20250929", "provider": "anthropic", "data": ["PHI"]}
+  ],
+  "eval": {"results": "evals/results.json", "threshold": 0.9}
+}

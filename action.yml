@@ -1,5 +1,5 @@
 name: Red Red Oak Container Scan
-description: "Scan Docker images with Trivy, trace each vulnerability to its source and fix it: rules first, then AI, every fix rescanned."
+description: "Trivy container scan with root-cause fixes, plus an AI/agent code audit and a malicious-dependency check."
 author: kingQueue
 branding:
   icon: shield
@@ -7,7 +7,9 @@ branding:
 
 inputs:
   mode:
-    description: "scan (scan + root-cause report) or fix (also repair, rebuild, rescan, verify)"
+    description: >-
+      scan (scan + root-cause report), fix (also repair, rebuild, rescan, verify), or ai-audit
+      (only the AI/agent code audit and the dependency check: no image, no Docker)
     default: scan
   image:
     description: image to scan. Empty = build `dockerfile` as redredoak-local:<sha>
@@ -63,14 +65,49 @@ inputs:
   job-summary:
     description: write the report to the job summary (true/false)
     default: "true"
+  ai-audit:
+    description: >-
+      also run the AI/agent code audit (prompt injection, tool permissions, secrets in prompts,
+      eval gate, ...) and the malicious-dependency check in scan and fix mode (true/false).
+      mode ai-audit runs it on its own
+    default: "false"
+  ai-audit-path:
+    description: folder to audit
+    default: "."
+  ai-manifest:
+    description: policy / tool allowlist / model inventory file (empty = .redredoak-ai.json in ai-audit-path)
+    default: ""
+  ai-changed-from:
+    description: >-
+      git ref to diff against, for the eval gate (AI006) and prompt-growth (AI010) rules.
+      Empty = the pull request's base, or the commit before the push. "none" = no diff checks
+    default: ""
+  ai-fail-on:
+    description: lowest AI-audit severity that blocks (CRITICAL, HIGH, MEDIUM, LOW). Empty = the manifest's (HIGH)
+    default: ""
+  ai-osv:
+    description: look dependencies up in OSV's malicious-package data (true/false; false = bundled list only)
+    default: "true"
 
 outputs:
   status:
-    description: pass, blocked, fixed, not-fixed or error
-    value: ${{ steps.run.outputs.status }}
+    description: pass, blocked, fixed, not-fixed or error (in ai-audit mode, the AI audit's status)
+    value: ${{ steps.run.outputs.status || steps.ai.outputs.status }}
   exit-code:
-    description: 0 pass or fixed, 1 still blocked, 2 error
-    value: ${{ steps.run.outputs.rc }}
+    description: 0 pass or fixed, 1 still blocked, 2 error (in ai-audit mode, the AI audit's)
+    value: ${{ steps.run.outputs.rc || steps.ai.outputs.rc }}
+  ai-status:
+    description: "AI audit result: pass, blocked, error, or empty when it did not run"
+    value: ${{ steps.ai.outputs.status }}
+  ai-findings:
+    description: number of AI-audit and dependency findings (all severities)
+    value: ${{ steps.ai.outputs.findings }}
+  ai-blocking:
+    description: number of those at or above ai-fail-on
+    value: ${{ steps.ai.outputs.blocking }}
+  ai-sarif:
+    description: SARIF file of the AI audit, for github/codeql-action/upload-sarif
+    value: ${{ steps.ai.outputs.sarif }}
   image:
     description: the image that was scanned (and, after a verified fix, retagged)
     value: ${{ steps.prep.outputs.image }}
@@ -98,7 +135,7 @@ runs:
         IN_MODE: ${{ inputs.mode }}
         IN_BUILD: ${{ inputs.build }}
       run: |
-        case "$IN_MODE" in scan|fix) ;; *) echo "::error::mode must be scan or fix, got '$IN_MODE'"; exit 2;; esac
+        case "$IN_MODE" in scan|fix|ai-audit) ;; *) echo "::error::mode must be scan, fix or ai-audit, got '$IN_MODE'"; exit 2;; esac
         case "$IN_BUILD" in auto|always|never) ;; *) echo "::error::build must be auto, always or never"; exit 2;; esac
         image="${IN_IMAGE:-redredoak-local:${GITHUB_SHA}}"
         reports="$RUNNER_TEMP/redredoak-reports"
@@ -125,6 +162,7 @@ runs:
         echo "REDREDOAK_NO_BANNER=1" >> "$GITHUB_ENV"
 
     - name: Build
+      if: inputs.mode != 'ai-audit'
       shell: bash
       env:
         IMAGE: ${{ steps.prep.outputs.image }}
@@ -141,6 +179,7 @@ runs:
 
     - name: Red Red Oak
       id: run
+      if: inputs.mode != 'ai-audit'
       shell: bash
       env:
         IMAGE: ${{ steps.prep.outputs.image }}
@@ -203,16 +242,27 @@ runs:
           python "$GITHUB_ACTION_PATH/ci_summary.py" "$MODE" "$RUNNER_TEMP/redredoak.log" "$rc" "$IMAGE" --no-decision
         fi
 
+    - name: AI audit
+      id: ai
+      if: inputs.mode == 'ai-audit' || inputs.ai-audit == 'true'
+      shell: bash
+      env:
+        AUDIT_PATH: ${{ inputs.ai-audit-path }}
+        MANIFEST: ${{ inputs.ai-manifest }}
+        CHANGED_FROM: ${{ inputs.ai-changed-from }}
+        AI_FAIL_ON: ${{ inputs.ai-fail-on }}
+        OSV: ${{ inputs.ai-osv }}
+        SUMMARY: ${{ inputs.job-summary }}
+        REPORTS: ${{ steps.prep.outputs.reports }}
+      run: bash "$GITHUB_ACTION_PATH/ai_audit_step.sh"
+
     - name: Result
       shell: bash
       env:
         RC: ${{ steps.run.outputs.rc }}
         STATUS: ${{ steps.run.outputs.status }}
+        AI_RC: ${{ steps.ai.outputs.rc }}
+        AI_STATUS: ${{ steps.ai.outputs.status }}
+        MODE: ${{ inputs.mode }}
         FAIL: ${{ inputs.fail-on-blocked }}
-      run: |
-        echo "Red Red Oak: $STATUS (exit $RC)"
-        if [ "$RC" -ge 2 ]; then echo "::error::Red Red Oak failed; see the log above"; exit 1; fi
-        if [ "$RC" = 1 ] && [ "$FAIL" = true ]; then
-          echo "::error::The image still breaks the vulnerability policy (set fail-on-blocked: false to only report)"
-          exit 1
-        fi
+      run: bash "$GITHUB_ACTION_PATH/ai_audit_step.sh" result
