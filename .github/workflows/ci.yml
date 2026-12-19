@@ -137,16 +137,24 @@ jobs:
           [ "$V_N" -ge 20 ] || { echo "::error::expected 20+ findings on the vulnerable agent"; exit 1; }
           [ "$C_STATUS" = pass ] && [ "$C_N" = 0 ] || { echo "::error::clean agent should pass with 0 findings"; exit 1; }
           python3 - "$V_SARIF" <<'PY'
-          import json, sys
+          import json, os, sys
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
           s = json.load(open(sys.argv[1]))
           rules = {r["ruleId"] for r in s["runs"][0]["results"]}
           print("rules fired:", sorted(rules))
           missing = {"AI001", "AI002", "AI003", "AI004", "AI005", "AI007", "AI008", "AI009", "AI011",
                      "AI012", "AI013", "AI014", "SC001", "SC002"} - rules
-          assert not missing, missing
-          r = json.load(open(sys.argv[1].replace("ai-audit.sarif", "ai-audit.json")))
-          print("OSV:", r["supply_chain"]["osv"])
-          assert r["supply_chain"]["osv"] == "ok", "OSV should be reachable from GitHub's runners"
+          if missing:
+              fail(f"rules that did not fire on the vulnerable agent: {sorted(missing)}")
+          r = json.load(open(os.path.join(os.path.dirname(sys.argv[1]), "ai-audit.json")))
+          sc = r["supply_chain"]
+          print("supply chain:", sc, "notes:", r["notes"])
+          if sc["osv"] != "ok":
+              fail(f"OSV lookup did not work from the runner: {sc['osv']} {r['notes']}")
+          osv = [f for f in r["findings"] if "osv" in f.get("sources", [])]
+          print(f"OSV confirmed {len(osv)} finding(s):", [f["message"][:80] for f in osv])
           PY
       - uses: actions/upload-artifact@v4
         if: always()

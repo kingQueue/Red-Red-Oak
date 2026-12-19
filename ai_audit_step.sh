@@ -33,6 +33,10 @@ fi
 
 : "${GITHUB_OUTPUT:=/dev/null}"
 REPORTS="${REPORTS:-${RUNNER_TEMP:-/tmp}/redredoak-reports}"
+# one folder per audit, so two audits in one job don't overwrite each other's reports
+out="$REPORTS/ai-audit"; n=2
+while [ -e "$out" ]; do out="$REPORTS/ai-audit-$n"; n=$((n + 1)); done
+REPORTS="$out"
 mkdir -p "$REPORTS"
 ref="${CHANGED_FROM:-}"
 if [ "$ref" = none ]; then
