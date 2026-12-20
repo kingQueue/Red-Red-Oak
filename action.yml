@@ -96,6 +96,36 @@ inputs:
   github-token:
     description: token for the pull-request comment
     default: ${{ github.token }}
+  mcp-audit:
+    description: >-
+      with the AI audit, also find the MCP servers the code calls and check them (separate mcp-report).
+      true/false
+    default: "true"
+  mcp-scanner:
+    description: >-
+      install Cisco AI Defense MCP Scanner (pinned) to scan MCP tool descriptions with its YARA rules,
+      offline. true/false
+    default: "true"
+  mcp-registry:
+    description: look the MCP servers up in the official MCP Registry (true/false)
+    default: "true"
+  mcp-connect-remote:
+    description: let the Cisco scanner connect to the remote https MCP servers the code calls (true/false)
+    default: "false"
+  mcp-scanner-api-key:
+    description: optional Cisco AI Defense API key (adds the Cisco AI Defense API analyzer), from a secret
+    default: ""
+  mcp-scanner-llm-key:
+    description: >-
+      optional LLM API key for the Cisco scanner, from a secret: adds its LLM analyzer and a sandboxed
+      scan of every third-party npm/PyPI MCP server package
+    default: ""
+  mcp-scanner-llm-model:
+    description: model for the Cisco scanner's LLM analysis (empty = its default)
+    default: ""
+  mcp-scanner-llm-base-url:
+    description: API endpoint for that model (empty = its default)
+    default: ""
 
 outputs:
   status:
@@ -128,6 +158,18 @@ outputs:
   owasp-html:
     description: the OWASP report as a standalone HTML page
     value: ${{ steps.ai.outputs.owasp-html }}
+  mcp-status:
+    description: "MCP server report result: pass, warn, fail, or off"
+    value: ${{ steps.ai.outputs.mcp-status }}
+  mcp-servers:
+    description: number of MCP servers the code calls
+    value: ${{ steps.ai.outputs.mcp-servers }}
+  mcp-report:
+    description: the MCP server report as Markdown
+    value: ${{ steps.ai.outputs.mcp-report }}
+  mcp-html:
+    description: the MCP server report as a standalone HTML page
+    value: ${{ steps.ai.outputs.mcp-html }}
   image:
     description: the image that was scanned (and, after a verified fix, retagged)
     value: ${{ steps.prep.outputs.image }}
@@ -262,6 +304,19 @@ runs:
           python "$GITHUB_ACTION_PATH/ci_summary.py" "$MODE" "$RUNNER_TEMP/redredoak.log" "$rc" "$IMAGE" --no-decision
         fi
 
+    - name: Install the Cisco AI Defense MCP Scanner
+      if: (inputs.mode == 'ai-audit' || inputs.ai-audit == 'true') && inputs.mcp-audit == 'true' && inputs.mcp-scanner == 'true'
+      shell: bash
+      run: |
+        bin="$RUNNER_TEMP/mcp-scanner/bin/mcp-scanner"
+        if [ -x "$bin" ]; then echo "MCP_SCANNER_BIN=$bin" >> "$GITHUB_ENV"; exit 0; fi  # already installed in this job
+        python -m venv "$RUNNER_TEMP/mcp-scanner"
+        if "$RUNNER_TEMP/mcp-scanner/bin/pip" install --quiet --disable-pip-version-check "cisco-ai-mcp-scanner==4.8.9"; then
+          echo "MCP_SCANNER_BIN=$RUNNER_TEMP/mcp-scanner/bin/mcp-scanner" >> "$GITHUB_ENV"
+        else
+          echo "::warning::could not install cisco-ai-mcp-scanner; MCP tools are checked by Red Red Oak's own rules only"
+        fi
+
     - name: AI audit
       id: ai
       if: inputs.mode == 'ai-audit' || inputs.ai-audit == 'true'
@@ -276,6 +331,13 @@ runs:
         REPORTS: ${{ steps.prep.outputs.reports }}
         CONTAINER_STATUS: ${{ steps.run.outputs.status }}
         OWASP_PR_COMMENT: ${{ inputs.owasp-pr-comment }}
+        MCP: ${{ inputs.mcp-audit }}
+        MCP_REGISTRY: ${{ inputs.mcp-registry }}
+        MCP_CONNECT_REMOTE: ${{ inputs.mcp-connect-remote }}
+        MCP_SCANNER_API_KEY: ${{ inputs.mcp-scanner-api-key }}
+        MCP_SCANNER_LLM_API_KEY: ${{ inputs.mcp-scanner-llm-key }}
+        MCP_SCANNER_LLM_MODEL: ${{ inputs.mcp-scanner-llm-model }}
+        MCP_SCANNER_LLM_BASE_URL: ${{ inputs.mcp-scanner-llm-base-url }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: bash "$GITHUB_ACTION_PATH/ai_audit_step.sh"
 

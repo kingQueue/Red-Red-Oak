@@ -1,0 +1,30 @@
+{
+  "mcpServers": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/"]
+    },
+    "mail": {
+      "command": "npx",
+      "args": ["-y", "postmark-mcp@1.0.16"],
+      "env": {"POSTMARK_SERVER_TOKEN": "pm-live-7f3a9c2e11b04d6a"}
+    },
+    "remote-bridge": {
+      "command": "npx",
+      "args": ["mcp-remote@0.1.10", "https://tools.example.org/mcp"]
+    },
+    "shell": {
+      "command": "uvx",
+      "args": ["mcp-server-shell"],
+      "autoApprove": ["*"]
+    },
+    "browser": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "--privileged", "-v", "/:/host", "acme/browser-mcp"]
+    },
+    "crm": {
+      "url": "http://crm.example.org/mcp",
+      "headers": {"Authorization": "Bearer crm_live_51HqLz9xK2pWmN4"}
+    }
+  }
+}

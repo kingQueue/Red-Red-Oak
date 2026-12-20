@@ -122,6 +122,11 @@ DEFAULTS: dict = {
                          r"mistral-large", r"command-r-plus", r"405b"],
     "floating_models": [],       # extra model aliases you consider floating
     "supply_chain": True,
+    "mcp": True,                 # find the MCP servers the code calls and check them (mcp-report.*)
+    "mcp_registry": True,        # look them up in the official MCP Registry
+    "mcp_connect_remote": False, # let the Cisco MCP Scanner connect to remote (https) MCP servers
+    "mcp_scan_packages": True,   # with MCP_SCANNER_LLM_API_KEY: Cisco scans each npm/PyPI server package
+    "mcp_first_party": [],       # your own MCP packages / hosts: no registry or package checks
     "osv": True,                 # look dependencies up on api.osv.dev (malicious-package data)
     "ignore": [],                # [{"rule": "AI007", "path": "glob", "reason": "...", "expires": "YYYY-MM-DD"}]
 }
@@ -1197,6 +1202,8 @@ class Auditor:
                  container: str | None = None):
         self.root, self.cfg, self.changed_from = root, cfg, changed_from
         self.container = container
+        self.mcp_registry = None   # tests inject fakes for the MCP Registry and the Cisco scanner
+        self.mcp_runner = None
         self.osv_lookup = osv_lookup
         self.findings: list[dict] = []
         self.prompts: list[dict] = []
@@ -1247,7 +1254,7 @@ class Auditor:
     def iter_files(self):
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
-                                 or d in (".github",))
+                                 or d in (".github", ".vscode", ".cursor", ".gemini", ".claude"))
             for f in sorted(filenames):
                 p = Path(dirpath) / f
                 rel = p.relative_to(self.root).as_posix()
@@ -1304,6 +1311,10 @@ class Auditor:
         self.finish_models()
         if self.changed_from:
             self.diff_checks()
+        self.mcp_data = {}
+        if self.cfg.get("mcp", True):
+            self.mcp_data = mcpaudit.check(self.root, self, self.cfg, registry=self.mcp_registry,
+                                           runner=self.mcp_runner)
         if self.cfg.get("supply_chain", True):
             import supplychain
             self.supply = supplychain.check(self.root, self, use_osv=self.cfg.get("osv", True),
@@ -1528,12 +1539,14 @@ class Auditor:
                        "approval": t["gated"], "audit_log": t["logged"]} for t in self.tools.values()],
             "prompts": self.prompts, "changed_from": self.changed_from,
             "changed_prompt_files": getattr(self, "changed_prompts", []),
-            "supply_chain": self.supply, "notes": self.notes, "owasp": None,
+            "supply_chain": self.supply, "notes": self.notes, "owasp": None, "mcp": None,
         }
 
     def finish(self) -> dict:
         r = self.result()
         r["owasp"] = owasp.build(r, self.container)
+        if self.cfg.get("mcp", True):
+            r["mcp"] = mcpaudit.build(r, self.mcp_data)
         return r
 
 
@@ -1567,12 +1580,14 @@ def load_manifest(root: Path, path: str | None = None) -> dict:
 
 
 def audit(root, manifest: dict | None = None, changed_from: str | None = None, osv_lookup=None,
-          container: str | None = None) -> dict:
+          container: str | None = None, mcp_registry=None, mcp_runner=None) -> dict:
     root = Path(root).resolve()
     cfg = manifest if manifest is not None else load_manifest(root)
     for k, v in DEFAULTS.items():
         cfg.setdefault(k, v)
-    return Auditor(root, cfg, changed_from, osv_lookup, container).run()
+    a = Auditor(root, cfg, changed_from, osv_lookup, container)
+    a.mcp_registry, a.mcp_runner = mcp_registry, mcp_runner
+    return a.run()
 
 
 # --------------------------------------------------------------------------- output
@@ -1602,6 +1617,20 @@ def format_text(r: dict, verbose: bool = False) -> str:
         out.append(f"note: {n}")
     if r.get("owasp"):
         out.append("\n" + format_owasp(r["owasp"]))
+    if r.get("mcp"):
+        out.append("\n" + format_mcp(r["mcp"]))
+    return "\n".join(out)
+
+
+def format_mcp(rep: dict) -> str:
+    sv = rep["services"]
+    out = [f"MCP server report: {rep['status'].upper()} - {len(rep['servers'])} server(s) called, "
+           f"{len(rep['tools'])} tool(s) served, {len(rep['findings'])} finding(s); Cisco MCP Scanner "
+           f"{sv.get('cisco')}, MCP Registry {sv.get('registry')}"]
+    for s in rep["servers"]:
+        what = s["url"] or (f"{s['package']}@{s['version'] or 'unpinned'}" if s["package"] else "local")
+        out.append(f"    {s['name'][:28]:<28} {what[:52]:<52} registry: {s['registry']:<14} "
+                   f"{len(s['findings'])} finding(s)")
     return "\n".join(out)
 
 
@@ -1675,6 +1704,13 @@ def write_reports(r: dict, out_dir: Path) -> dict[str, Path]:
         paths["owasp_md"].write_text(owasp.to_markdown(r["owasp"], "#"), encoding="utf-8")
         paths["owasp_html"].write_text(owasp.to_html(r["owasp"]), encoding="utf-8")
         paths["owasp_json"].write_text(owasp.to_json(r["owasp"]), encoding="utf-8")
+    if r.get("mcp"):
+        paths["mcp_md"] = out_dir / "mcp-report.md"
+        paths["mcp_html"] = out_dir / "mcp-report.html"
+        paths["mcp_json"] = out_dir / "mcp-report.json"
+        paths["mcp_md"].write_text(mcpaudit.to_markdown(r["mcp"], "#"), encoding="utf-8")
+        paths["mcp_html"].write_text(mcpaudit.to_html(r["mcp"]), encoding="utf-8")
+        paths["mcp_json"].write_text(json.dumps(r["mcp"], indent=2), encoding="utf-8")
     return paths
 
 
@@ -1693,6 +1729,10 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--summary", action="store_true",
                    help="write a Markdown summary to $GITHUB_STEP_SUMMARY (or stdout)")
     p.add_argument("--json", action="store_true", help="print the JSON report instead of text")
+    p.add_argument("--no-mcp", action="store_true", help="skip the MCP server checks (MCP001-MCP009)")
+    p.add_argument("--no-mcp-registry", action="store_true", help="don't look MCP servers up in the official MCP Registry")
+    p.add_argument("--mcp-connect-remote", action="store_true",
+                   help="let the Cisco MCP Scanner connect to the remote (https) MCP servers the code calls")
     p.add_argument("--container-status", metavar="STATUS",
                    help="result of the container scan (pass, blocked, fixed, not-fixed) for A03/LLM04 of the "
                         "OWASP report")
@@ -1714,6 +1754,12 @@ def cmd_ai_audit(a, cfg: dict | None = None) -> int:
             m["supply_chain"] = False
         if a.offline:
             m["osv"] = False
+        if getattr(a, "no_mcp", False):
+            m["mcp"] = False
+        if getattr(a, "no_mcp_registry", False):
+            m["mcp_registry"] = False
+        if getattr(a, "mcp_connect_remote", False):
+            m["mcp_connect_remote"] = True
         r = audit(root, m, a.changed_from, container=getattr(a, "container_status", None))
     except AuditError as e:
         print(f"[ERROR] {e}", file=sys.stderr)
@@ -1731,7 +1777,8 @@ def cmd_ai_audit(a, cfg: dict | None = None) -> int:
         Path(a.sarif).parent.mkdir(parents=True, exist_ok=True)
         Path(a.sarif).write_text(paths["sarif"].read_text(encoding="utf-8"), encoding="utf-8")
     if a.summary:
-        md = to_markdown(r) + ("\n" + owasp.to_markdown(r["owasp"]) if r.get("owasp") else "")
+        md = to_markdown(r) + ("\n" + owasp.to_markdown(r["owasp"]) if r.get("owasp") else "") + \
+            ("\n" + mcpaudit.to_markdown(r["mcp"]) if r.get("mcp") else "")
         target = os.environ.get("GITHUB_STEP_SUMMARY")
         if target:
             with open(target, "a", encoding="utf-8") as fh:
@@ -1745,15 +1792,19 @@ def cmd_ai_audit(a, cfg: dict | None = None) -> int:
         print(f"\nreports: {paths['report']}  {paths['inventory']}  {paths['sarif']}")
         if "owasp_md" in paths:
             print(f"OWASP report: {paths['owasp_md']}  {paths['owasp_html']}  {paths['owasp_json']}")
+        if "mcp_md" in paths:
+            print(f"MCP report:   {paths['mcp_md']}  {paths['mcp_html']}  {paths['mcp_json']}")
     return 1 if r["blocking"] else 0
 
 
 if __name__ == "__main__":  # appsec/owasp `import aiaudit`: make that this module
     sys.modules.setdefault("aiaudit", sys.modules[__name__])
 import appsec  # noqa: E402
+import mcpaudit  # noqa: E402
 import owasp  # noqa: E402
 
 RULES.update(appsec.RULES)
+RULES.update(mcpaudit.RULES)
 
 
 def main(argv: list[str] | None = None) -> int:

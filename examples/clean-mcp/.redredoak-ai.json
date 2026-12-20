@@ -1,0 +1,8 @@
+{
+  "fail_on": "LOW",
+  "tools": {
+    "add": {"scope": "read"},
+    "multiply": {"scope": "read"}
+  },
+  "mcp_first_party": ["docs.example.org"]
+}

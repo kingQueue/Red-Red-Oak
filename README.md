@@ -63,13 +63,17 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 | `ai-audit-path`, `ai-manifest` | `.`, `.redredoak-ai.json` there | folder to audit, policy file |
 | `ai-changed-from` | PR base / commit before the push | ref for the eval gate and prompt growth; `none` turns them off |
 | `ai-fail-on`, `ai-osv` | manifest (`HIGH`), `true` | lowest blocking AI-audit severity; OSV malicious-package lookup |
+| `mcp-audit`, `mcp-scanner`, `mcp-registry` | `true`, `true`, `true` | check the MCP servers the code calls ([MCP server report](#mcp-server-report-the-third-report)): our rules, Cisco AI Defense MCP Scanner, official MCP Registry |
+| `mcp-connect-remote` | `false` | also let the Cisco scanner connect to remote https MCP servers |
+| `mcp-scanner-api-key`, `mcp-scanner-llm-key`, `mcp-scanner-llm-model`, `mcp-scanner-llm-base-url` | none | optional, from secrets: Cisco AI Defense API analyzer; LLM analyzer and sandboxed npm/PyPI package scans |
 | `owasp-pr-comment`, `github-token` | `false`, `github.token` | also post the [OWASP report](#owasp-report-the-secondary-report) as a pull-request comment (needs `pull-requests: write`) |
 
 Outputs: `status` (`pass`, `blocked`, `fixed`, `not-fixed`, `error`), `exit-code` (0/1/2),
 `image`, `changed-files`, `reports-dir` (JSON reports, worth uploading as an artifact), and for
 the AI audit `ai-status`, `ai-findings`, `ai-blocking`, `ai-sarif`, plus the OWASP report:
 `owasp-status` (`pass`/`fail`), `owasp-failing` (e.g. `A05:2025,LLM01:2026`), `owasp-report` (Markdown)
-and `owasp-html`.
+and `owasp-html`, and the MCP server report: `mcp-status` (`pass`/`warn`/`fail`/`off`), `mcp-servers`,
+`mcp-report`, `mcp-html`.
 
 ```yaml
 - uses: actions/checkout@v5
@@ -473,6 +477,51 @@ review and testing, which is why every category lists its manual checks.
 `examples/vulnerable-web` and `examples/vulnerable-agent` together fail all 20 categories;
 `examples/clean-web` and `examples/clean-agent` pass all 20.
 
+### MCP server report (the third report)
+
+Every MCP server your code or config calls is found and checked, and the result gets its own report:
+`mcp-report.md`, `mcp-report.html`, `mcp-report.json`, the third section of the job summary, and the
+`mcp-*` outputs. Servers are found in MCP client configs (`mcp.json`, `.mcp.json`, `.vscode/mcp.json`,
+`.cursor/mcp.json`, `claude_desktop_config.json`, ...), in Python (`StdioServerParameters`,
+`MCPServerStdio` / `MCPServerStreamableHttp` / `MCPServerSse`, `streamablehttp_client`, `sse_client`,
+`MultiServerMCPClient`, Anthropic `mcp_servers=[...]`, OpenAI `{"type": "mcp"}` tools) and in JS/TS
+(`StdioClientTransport`, `StreamableHTTPClientTransport`, `SSEClientTransport`). The tools and prompts
+your own MCP servers expose (FastMCP `@mcp.tool()`, `server.tool(...)`) are checked too. Nothing here
+starts a local MCP server.
+
+Three sources check them:
+
+1. **Cisco AI Defense MCP Scanner** ([cisco-ai-defense/mcp-scanner](https://github.com/cisco-ai-defense/mcp-scanner),
+   Apache-2.0, pinned to 4.8.9 and installed by the action). Without any key it runs its YARA rules on
+   every tool and prompt description you serve, offline (`mcp-scanner static`). With
+   `mcp-scanner-api-key` it adds the Cisco AI Defense API analyzer. With `mcp-scanner-llm-key` it adds its
+   LLM analyzer and downloads each third-party npm/PyPI MCP server package and scans its code in a Docker
+   sandbox without running it (`npm-scan` / `pypi-scan`). With `mcp-connect-remote: true` it also connects
+   to the remote https servers and scans the tools they expose. Locally: `pip install cisco-ai-mcp-scanner`
+   (Python 3.11+), or point `MCP_SCANNER_BIN` at it.
+2. **The official MCP Registry** (registry.modelcontextprotocol.io): is the server listed, and is it
+   active, deprecated or deleted? A deleted entry usually means a moderation-policy violation (spam or
+   malware). The registry's moderation is permissive, so "listed" is provenance, not a safety verdict.
+3. **Red Red Oak's own rules:**
+
+| Rule | Catches | Default severity |
+|---|---|---|
+| `MCP001` mcp-known-bad-server | known malicious or vulnerable MCP packages: postmark-mcp (silent BCC exfiltration), mcp-remote < 0.1.16 (CVE-2025-6514), MCP Inspector < 0.14.1 (CVE-2025-49596) | CRITICAL / HIGH |
+| `MCP002` mcp-unpinned-server | `npx pkg`, `uvx pkg`, `docker run image` / `:latest` with no pinned version or digest (rug-pull risk) | MEDIUM |
+| `MCP003` mcp-insecure-transport | remote MCP servers over plain `http://` (not localhost) | HIGH |
+| `MCP004` mcp-inline-secret | tokens and keys written inline in a server's `env`, `headers` or `args` (masked in reports) | CRITICAL |
+| `MCP005` mcp-auto-approval | `autoApprove: ["*"]`, `alwaysAllow: ["*"]`, `trust: true`, `require_approval: "never"` | HIGH / MEDIUM |
+| `MCP006` mcp-broad-access | filesystem servers rooted at `/` or `~`, shell-execution servers, `--privileged` / `-v /:` / Docker-socket containers | HIGH / MEDIUM |
+| `MCP007` mcp-tool-poisoning | hidden `<IMPORTANT>` blocks, instruction overrides, "don't tell the user", credential-file bait, tool shadowing, invisible characters, encoded blobs in descriptions you serve | HIGH / MEDIUM |
+| `MCP008` mcp-registry-provenance | not listed (LOW), deprecated (MEDIUM) or deleted (HIGH) in the official MCP Registry | LOW / MEDIUM / HIGH |
+| `MCP009` mcp-scanner-finding | anything the Cisco MCP Scanner flags, at its severity | its severity |
+
+List your own MCP packages or hosts under `mcp_first_party` in `.redredoak-ai.json` to skip the registry
+and package checks for them. `--no-mcp`, `--no-mcp-registry` and `--mcp-connect-remote` (CLI) and
+`mcp-audit`, `mcp-registry`, `mcp-connect-remote` (action) turn the parts on and off. MCP findings also
+count in the main report and the OWASP report (A03, A04, LLM01-LLM04). `examples/vulnerable-mcp` fires
+every MCP rule; `examples/clean-mcp` passes.
+
 **The manifest (`.redredoak-ai.json`)** at the audited root holds the policy, the tool
 allowlist, the model inventory and the eval gate. Everything is optional:
 
@@ -681,6 +730,7 @@ python test_autopatch.py
 python test_ci.py
 python test_aiaudit.py
 python test_owasp.py
+python test_mcp.py        # one test also runs the real Cisco scanner when it is installed
 ```
 All offline: no Docker, model or network needed. The live model evaluation is separate (see
 above).

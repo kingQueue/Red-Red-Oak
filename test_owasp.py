@@ -339,7 +339,8 @@ class Functional(unittest.TestCase):
                             worst[c["id"]] = c["status"]
                 for name in ("owasp-report.md", "owasp-report.html", "owasp-report.json"):
                     self.assertTrue((Path(t) / str(i) / name).exists(), name)
-            self.assertEqual(set(aiaudit.RULES) - fired, {"AI006", "AI010"})  # diff-only rules: test_aiaudit
+            mcp = {r for r in aiaudit.RULES if r.startswith("MCP")}  # test_mcp.py, on examples/vulnerable-mcp
+            self.assertEqual(set(aiaudit.RULES) - fired - mcp, {"AI006", "AI010"})  # diff-only rules: test_aiaudit
             self.assertEqual(len(worst), 20, f"categories never hit: "
                              f"{sorted(set(c for _, _, cs in owasp.STANDARDS for c, *_ in cs) - set(worst))}")
 

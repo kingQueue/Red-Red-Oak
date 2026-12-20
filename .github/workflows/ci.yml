@@ -31,6 +31,8 @@ jobs:
           python test_ci.py
           python test_aiaudit.py
           python test_owasp.py
+          python -m venv /tmp/mcpscan && /tmp/mcpscan/bin/pip install --quiet "cisco-ai-mcp-scanner==4.8.9"
+          MCP_SCANNER_BIN=/tmp/mcpscan/bin/mcp-scanner python test_mcp.py
 
   scan-demo:
     needs: tests
@@ -154,6 +156,53 @@ jobs:
           done
           [ "$C_OWASP" = pass ] && [ "$C_N" = 0 ] || { echo "::error::clean web should pass with 0 findings"; exit 1; }
           grep -q "<!DOCTYPE html>" "$W_HTML" && grep -q "OWASP Top 10:2025" "$W_MD" || { echo "::error::OWASP report files missing"; exit 1; }
+      - name: vulnerable MCP setup must fail the MCP report
+        id: mcpbad
+        uses: ./
+        with:
+          mode: ai-audit
+          ai-audit-path: examples/vulnerable-mcp
+          ai-changed-from: none
+          fail-on-blocked: "false"
+      - name: clean MCP setup must pass
+        id: mcpok
+        uses: ./
+        with:
+          mode: ai-audit
+          ai-audit-path: examples/clean-mcp
+          ai-changed-from: none
+          mcp-registry: "false"   # fixture names are fictional; the registry is exercised above
+      - name: Check the MCP outputs, the Cisco scanner and the MCP Registry
+        env:
+          B_STATUS: ${{ steps.mcpbad.outputs.mcp-status }}
+          B_SERVERS: ${{ steps.mcpbad.outputs.mcp-servers }}
+          B_MD: ${{ steps.mcpbad.outputs.mcp-report }}
+          G_STATUS: ${{ steps.mcpok.outputs.mcp-status }}
+          G_N: ${{ steps.mcpok.outputs.ai-findings }}
+        run: |
+          echo "vulnerable MCP: $B_STATUS ($B_SERVERS servers); clean MCP: $G_STATUS, $G_N findings"
+          [ "$B_STATUS" = fail ] && [ "$B_SERVERS" = 9 ] || { echo "::error::vulnerable MCP setup should fail with 9 servers"; exit 1; }
+          [ "$G_STATUS" = pass ] && [ "$G_N" = 0 ] || { echo "::error::clean MCP setup should pass with 0 findings"; exit 1; }
+          python3 - "$B_MD" <<'PY'
+          import json, os, sys
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+          r = json.load(open(os.path.join(os.path.dirname(sys.argv[1]), "mcp-report.json")))
+          sv = r["services"]
+          print("services:", sv)
+          rules = {f["rule"] for f in r["findings"]}
+          print("MCP rules fired:", sorted(rules))
+          if sv["cisco"] != "ok":
+              fail(f"Cisco MCP Scanner did not run: {sv['cisco']}")
+          if not any(f["rule"] == "MCP009" and "add" in f["message"] for f in r["findings"]):
+              fail("Cisco MCP Scanner should flag the poisoned `add` tool")
+          if sv["registry"] != "ok":
+              fail(f"official MCP Registry lookup did not work from the runner: {sv['registry']}")
+          missing = {f"MCP00{i}" for i in range(1, 10)} - rules
+          if missing:
+              fail(f"MCP rules that did not fire: {sorted(missing)}")
+          PY
       - name: Check the outputs and the OSV lookup
         env:
           V_STATUS: ${{ steps.vuln.outputs.status }}

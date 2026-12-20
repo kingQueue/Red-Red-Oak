@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem@2025.8.21", "./docs"]
+    },
+    "github": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN",
+               "ghcr.io/github/github-mcp-server@sha256:5c8a3f2d6a0f4b7e9d1c2b3a4f5e6d7c8b9a0f1e2d3c4b5a6f7e8d9c0b1a2f3e"],
+      "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN}"}
+    },
+    "docs": {
+      "url": "https://docs.example.org/mcp",
+      "headers": {"Authorization": "Bearer ${DOCS_MCP_TOKEN}"}
+    },
+    "calculator": {
+      "command": "python",
+      "args": ["server.py"]
+    }
+  }
+}
