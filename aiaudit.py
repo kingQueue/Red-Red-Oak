@@ -532,7 +532,7 @@ def route_info(node) -> dict | None:
                 methods |= {str(e.value).upper() for e in d.args[0].elts if isinstance(e, ast.Constant)}
         if not methods:
             methods = {"GET"}
-        return {"path": path, "methods": sorted(methods)}
+        return {"path": path, "methods": sorted(methods), "decorator": verb}
     return None
 
 
@@ -1213,6 +1213,8 @@ class Auditor:
         self.files: dict[str, str] = {}
         self.notes: list[str] = []
         self.supply: dict = {}
+        self._url_names: set[str] | None = None
+        self._url_names_done = False
 
     # ---- collection
 
@@ -1244,6 +1246,34 @@ class Auditor:
         t["gated"] = t["gated"] or gated
         t["logged"] = t["logged"] or logged
         t["has_body"] = t["has_body"] or node is not None
+
+    def django_url_names(self) -> set[str] | None:
+        """Every name a Django URLconf (urls.py) mentions, so an @api_view function no URL points
+        to can be told apart from a live endpoint. None when the project has no urls.py: then
+        nothing is known about routing and every view counts as reachable."""
+        if not self._url_names_done:
+            self._url_names_done = True
+            names: set[str] = set()
+            found = False
+            for rel, p in self.iter_files():
+                if not re.fullmatch(r"urls(_\w+)?\.py", p.name):
+                    continue
+                try:
+                    tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"), filename=rel)
+                except (OSError, SyntaxError, ValueError):
+                    continue
+                found = True
+                for n in ast.walk(tree):
+                    if isinstance(n, ast.Name):
+                        names.add(n.id)
+                    elif isinstance(n, ast.Attribute):
+                        names.add(n.attr)
+                    elif isinstance(n, ast.alias):
+                        names.add((n.asname or n.name).rsplit(".", 1)[-1])
+                    elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                        names.add(n.value.rsplit(".", 1)[-1])  # "app.views.name" string routes
+            self._url_names = names if found else None
+        return self._url_names
 
     # ---- walk
 

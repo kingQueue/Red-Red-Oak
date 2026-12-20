@@ -173,6 +173,20 @@ def _built_string(pf: A.PyFile, e, scope, depth=0):
     return None
 
 
+FILE_OBJECT_RE = re.compile(r"^((io|tempfile)\.)?(BytesIO|StringIO|open|TemporaryFile|"
+                            r"SpooledTemporaryFile|NamedTemporaryFile)$")
+
+
+def _file_object(e, scope, depth=0) -> bool:
+    """`e` is an in-memory or already-opened file object (BytesIO(...), open(...)), resolving names."""
+    if isinstance(e, ast.Call):
+        return bool(FILE_OBJECT_RE.search(A._clean(A.dotted(e.func))))
+    if isinstance(e, ast.Name) and depth < 3:
+        vals, s, _ = scope.lookup(e.id)
+        return bool(vals) and all(_file_object(v, s or scope, depth + 1) for v in vals)
+    return False
+
+
 def _llm(pf: A.PyFile, e, scope) -> bool:
     return bool(pf._llm_derived(e, scope))
 
@@ -223,6 +237,10 @@ def _cap_in_config(c: ast.Call) -> bool:
 
 def _check_route(pf, scope, info, global_auth, global_limit):
     a, fn = pf.a, scope.node
+    if info.get("decorator") == "api_view":
+        routed = a.django_url_names()
+        if routed is not None and fn.name not in routed:
+            return  # Django REST view that no urls.py points to: not reachable, so not an endpoint
     body = "\n".join(ast.unparse(b) for b in fn.body)  # code only: comments don't count as checks
     decorators = " ".join(A.dotted(d.func if isinstance(d, ast.Call) else d) for d in fn.decorator_list)
     defaults = " ".join(ast.get_source_segment(pf.text, d) or "" for d in fn.args.defaults + fn.args.kw_defaults if d)
@@ -269,7 +287,9 @@ def _check_call(pf: A.PyFile, c: ast.Call, scope) -> None:
     if name in ("open", "io.open", "send_file", "flask.send_file", "os.remove", "os.unlink", "shutil.rmtree",
                 "Path", "pathlib.Path", "FileResponse", "os.path.join") and arg0 is not None and sink != "reported":
         target = c.args[-1] if name == "os.path.join" and c.args else arg0
-        if pf.tainted(target, scope, mode="web", sanitizer=PATH_SANITIZER):
+        if name == "FileResponse" and _file_object(target, scope):
+            pass  # Django's FileResponse(BytesIO(...)): a file object, no path (open() is checked itself)
+        elif pf.tainted(target, scope, mode="web", sanitizer=PATH_SANITIZER):
             a.add("WEB002", rel, c.lineno, f"request data reaches {name}() as a file path", "HIGH")
 
     # ---- WEB003 SSRF
