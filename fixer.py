@@ -12,8 +12,11 @@ fix_max_attempts):
      image's OS and layer history, and the blocking findings grouped by package
   2. apply its edits (only to those files, only inside the build context)
   3. docker build --pull to a candidate tag
-  4. rescan the candidate; compare against the original findings
-  5. pass -> retag the candidate as the original image and stop;
+  4. when the edit changed library versions: the model also writes unit and functional tests for
+     the code that calls those libraries (fixtests.py); they must pass on the ORIGINAL image first,
+     then on the candidate (with fix_test_cmd, if set). Failing tests revert the edit
+  5. rescan the candidate (only after the tests pass); compare against the original findings
+  6. pass -> retag the candidate as the original image and stop;
      progress -> keep the edits and loop with what's left;
      build error / no progress -> undo this attempt and loop with the error as feedback
 Originals are backed up to <context>/.redredoak-backup/<timestamp>/ before anything changes.
@@ -28,6 +31,7 @@ import shutil
 from pathlib import Path
 
 import autopatch
+import fixtests
 import llm
 import rootcause
 import redredoak
@@ -388,6 +392,10 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
             rel = p.name  # Dockerfile outside the context dir
         allowed.setdefault(rel, p)
     dockerfile_rel = next(rel for rel, p in allowed.items() if p == dockerfile)
+    original_files = {rel: p.read_text(encoding="utf-8") for rel, p in allowed.items()}
+    tests_dir = cfg.get("fix_tests_dir") or fixtests.TESTS_DIR
+    tests_before = set(fixtests.generated_files(context, tests_dir))
+    tests_state: dict | None = None
     if code:
         log(f"      application code edits allowed (--allow-code-edits): {len(code)} source file(s)")
 
@@ -422,6 +430,16 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
             if not ok:
                 rec.update({"error": "runtime check failed", "smoke_log_tail": smoke_out})
                 return "smoke", smoke_out, None
+        if fixtests.generated_files(context, tests_dir) or cfg.get("fix_test_cmd"):
+            step("tests")
+            log("      running the tests on the candidate, before the rescan")
+            tr = fixtests.run_tests(candidate, context, cfg, tests_dir)
+            rec["tests"] = {k: tr[k] for k in ("ok", "ran", "failed", "runs")}
+            if not tr["ok"]:
+                rec.update({"error": "tests failed", "test_log_tail": tr["output"][-2000:]})
+                log(f"      tests FAIL on the candidate ({tr['failed']} failing of {tr['ran']})")
+                return "tests", tr["output"], None
+            log(f"      tests pass on the candidate: {tr['ran']} test(s) ({', '.join(tr['runs'])})")
         step("rescan")
         log("      rescanning the candidate (Trivy; no AI)")
         res = redredoak.scan(candidate, cfg, use_cache=False, sbom=False)
@@ -547,6 +565,22 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
         if changed:
             idle = 0
         log(f"      model: {rec['analysis'][:300]}")
+        libs = fixtests.changed_libraries(original_files, {r: p.read_text(encoding="utf-8")
+                                                           for r, p in allowed.items()})
+        rec["libraries"] = [f"{l['name']} {l['old']} -> {l['new']}" for l in libs]
+        covered = set((tests_state or {}).get("covered", []))
+        if libs and cfg.get("fix_generate_tests", True) and not {l["name"] for l in libs} <= covered:
+            sites = fixtests.call_sites(context, libs)
+            if sites:
+                stage("repair", attempt=n, of=max_attempts, step="tests")
+                tests_state = fixtests.generate(model, image, context, libs, sites, cfg, log)
+            else:
+                log("      the repository's code does not call the changed libraries directly; "
+                    "no tests to write (fix_test_cmd still runs, if set)")
+                tests_state = {"status": "no call sites", "libraries": libs, "call_sites": 0, "files": []}
+            tests_state["covered"] = sorted({l["name"] for l in libs})
+        rec["needs_tests"] = bool(libs) and bool(cfg.get("fix_generate_tests", True)) and \
+            (tests_state or {}).get("status") != "no call sites"
         if not changed:
             attempts.append({**rec, "error": "no changes"})
             idle += 1
@@ -564,6 +598,15 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
             feedback = ("Your edit was reverted because `docker build` failed. Build output tail:\n"
                         + tail[-2000:])
             log("      build failed; edit reverted")
+            continue
+        if outcome == "tests":
+            restore(snapshot)
+            feedback = ("Your edit was reverted: the image built and runs, but tests of the code that calls "
+                        "the upgraded libraries now fail. These tests pass on the original image, so the "
+                        "upgrade changed behaviour the application relies on. Pick versions that stay "
+                        "compatible" + (", or adapt the application code to the new API" if code else "")
+                        + ". Test output:\n" + tail[-2500:])
+            log("      tests failed on the candidate; edit reverted")
             continue
         if outcome == "smoke":
             restore(snapshot)
@@ -594,13 +637,33 @@ def repair(image: str, dockerfile: Path, context: Path, cfg: dict, *, max_attemp
 
     stage("finish")
     success = bool(best) and best["blocking"] == 0 and not best["eol"]
+    untested = success and bool(best.get("needs_tests")) and (tests_state or {}).get("status") != "ready"
+    if untested:
+        log("      the findings are gone, but no passing tests cover the changed libraries: "
+            "not counted as fixed")
+        success = False
     remaining = [] if success else (current_blocking if best else original_blocking)
+    if not best:  # nothing kept: take back the tests this run wrote, too
+        for rel in set(fixtests.generated_files(context, tests_dir)) - tests_before:
+            (context / rel).unlink(missing_ok=True)
     if success and retag:
         redredoak._run(["docker", "tag", candidate, image], 60, "docker tag")
         log(f"Retagged the verified candidate as {image}.")
     diff = diff_text(backup, allowed)
+    for rel in sorted(set(fixtests.generated_files(context, tests_dir)) - tests_before):
+        new = (context / rel).read_text(encoding="utf-8").splitlines(keepends=True)
+        diff += "".join(difflib.unified_diff([], new, "/dev/null", f"b/{rel}"))
+    tests_summary = None
+    if tests_state:
+        tests_summary = {k: v for k, v in tests_state.items() if k not in ("baseline", "candidate")}
+        tests_summary["baseline"] = {k: tests_state["baseline"][k] for k in ("ok", "ran", "failed")} \
+            if tests_state.get("baseline") else None
+        tests_summary["candidate"] = (best or {}).get("tests")
+    elif best and best.get("tests"):
+        tests_summary = {"status": "existing tests only", "candidate": best["tests"]}
     summary = {
-        "status": "fixed" if success else ("partial" if best else "failed"),
+        "status": "fixed" if success else ("untested" if untested else "partial" if best else "failed"),
+        "tests": tests_summary,
         "image": image, "model": str(model) if model else "none (rule-based fixes only)",
         "backup": str(backup), "rules": rules,
         "rootcause_report": str(rc_path),
@@ -651,6 +714,10 @@ def fix_options(a, cfg) -> tuple[Path, Path]:
         cfg["fix_smoke_cmd"] = a.smoke_cmd
     if a.no_smoke:
         cfg["fix_smoke"] = False
+    if getattr(a, "test_cmd", None):
+        cfg["fix_test_cmd"] = a.test_cmd
+    if getattr(a, "no_generated_tests", False):
+        cfg["fix_generate_tests"] = False
     if getattr(a, "no_rules", False):
         cfg["fix_rules"] = False
     if getattr(a, "allow_code_edits", False):
@@ -670,6 +737,8 @@ def print_summary(s: dict, out=print) -> int:
     out()
     out({"fixed": "[FIXED] all blocking findings verified gone",
          "partial": "[PARTIAL] some findings fixed; the image still fails the policy",
+        "untested": "[UNTESTED] the findings are gone, but no passing tests cover the code that calls the "
+                    "changed libraries, so the dependency fix is not counted as done",
          "failed": "[FAILED] no attempt improved the image; files restored"}[s["status"]])
     r = s.get("rules") or {}
     if r.get("enabled"):
@@ -677,6 +746,20 @@ def print_summary(s: dict, out=print) -> int:
             + ("" if s.get("model", "").startswith("none") else f"; then model {s['model']}"))
     if s.get("runtime_check", "on") != "on":
         out(f"Runtime check {s['runtime_check'][:300]}")
+    t = s.get("tests")
+    if t:
+        libs = ", ".join(f"{l['name']} {l['old']} -> {l['new']}" for l in t.get("libraries", [])[:8])
+        cand = t.get("candidate") or {}
+        base = t.get("baseline") or {}
+        out(f"Tests for the changed libraries: {t['status']}" + (f" ({libs})" if libs else ""))
+        if t.get("files"):
+            kinds = t.get("kinds", {})
+            out("  written: " + ", ".join(f"{f} [{kinds.get(f, '?')}]" for f in t["files"]))
+        if base:
+            out(f"  original image: {base.get('ran', 0)} test(s) pass")
+        if cand:
+            out(f"  repaired image: {cand.get('ran', 0)} test(s), {cand.get('failed', 0)} failing"
+                f" ({', '.join(cand.get('runs', []))}) -> {'PASS' if cand.get('ok') else 'FAIL'}")
     if s["diff"]:
         out("\nChanges kept (review before committing):\n" + s["diff"])
     out(f"backup: {s['backup']}\nfix report: {s['fix_report']}\n")

@@ -32,6 +32,10 @@ if [ "${1:-}" = result ]; then
 fi
 
 : "${GITHUB_OUTPUT:=/dev/null}"
+# Cisco MCP Scanner keys: mask them in the log; drop empty ones so the scanner uses its defaults
+for v in MCP_SCANNER_API_KEY MCP_SCANNER_LLM_API_KEY MCP_SCANNER_LLM_MODEL MCP_SCANNER_LLM_BASE_URL; do
+  if [ -z "${!v:-}" ]; then unset "$v"; elif [ "${v%KEY}" != "$v" ]; then echo "::add-mask::${!v}"; fi
+done
 REPORTS="${REPORTS:-${RUNNER_TEMP:-/tmp}/redredoak-reports}"
 # one folder per audit, so two audits in one job don't overwrite each other's reports
 out="$REPORTS/ai-audit"; n=2
@@ -68,6 +72,9 @@ args=("$HERE/aiaudit.py" "${AUDIT_PATH:-.}" --out "$REPORTS" --json)
 [ "${OSV:-true}" = false ] && args+=(--offline)
 [ "${SUMMARY:-true}" = true ] && args+=(--summary)
 [ -n "${CONTAINER_STATUS:-}" ] && args+=(--container-status "$CONTAINER_STATUS")
+[ "${MCP:-true}" = false ] && args+=(--no-mcp)
+[ "${MCP_REGISTRY:-true}" = false ] && args+=(--no-mcp-registry)
+[ "${MCP_CONNECT_REMOTE:-false}" = true ] && args+=(--mcp-connect-remote)
 
 python3 "${args[@]}" > "$REPORTS/ai-audit.stdout.json"
 rc=$?
@@ -97,17 +104,24 @@ for f in r["findings"][:50]:
     msg += " | fix: " + (f.get("remedy") or f["fix"])
     file = os.path.relpath(os.path.join(base, f["file"])).replace(os.sep, "/")
     print(f"::{level[f['severity']]} file={prop(file)},line={f['line']},title={f['severity']} {f['rule']}::{esc(msg)}")
+m = r.get("mcp") or {}
+if m:
+    sv = m.get("services", {})
+    print(f"MCP servers: {m['status'].upper()} - {len(m['servers'])} called, {len(m['tools'])} served, "
+          f"{len(m['findings'])} finding(s); Cisco MCP Scanner {sv.get('cisco')} {sv.get('cisco_analyzers') or ''}, "
+          f"MCP Registry {sv.get('registry')}")
 for n in r.get("notes", []):
     print(f"note: {n}")
 PY
 case "$rc" in 0) status=pass ;; 1) status=blocked ;; *) status=error ;; esac
-read -r findings blocking owasp_status owasp_failing < <(python3 -c '
+read -r findings blocking owasp_status owasp_failing mcp_status mcp_servers mcp_findings < <(python3 -c '
 import json,sys
 try:
-    r=json.load(open(sys.argv[1])); o=r.get("owasp") or {}
-    print(len(r["findings"]), r["blocking"], o.get("status", "none"), ",".join(o.get("failing", [])) or "-")
+    r=json.load(open(sys.argv[1])); o=r.get("owasp") or {}; m=r.get("mcp") or {}
+    print(len(r["findings"]), r["blocking"], o.get("status", "none"), ",".join(o.get("failing", [])) or "-",
+          m.get("status", "off"), len(m.get("servers", [])), len(m.get("findings", [])))
 except Exception:
-    print(0, 0, "none", "-")' "$REPORTS/ai-audit.stdout.json")
+    print(0, 0, "none", "-", "off", 0, 0)' "$REPORTS/ai-audit.stdout.json")
 [ "$owasp_failing" = - ] && owasp_failing=""
 if [ "${OWASP_PR_COMMENT:-false}" = true ] && [ -f "$REPORTS/owasp-report.md" ]; then
   python3 "$HERE/pr_comment.py" "$REPORTS" || true
@@ -123,5 +137,11 @@ fi
   echo "owasp-report=$REPORTS/owasp-report.md"
   echo "owasp-html=$REPORTS/owasp-report.html"
   echo "owasp-json=$REPORTS/owasp-report.json"
+  echo "mcp-status=$mcp_status"
+  echo "mcp-servers=$mcp_servers"
+  echo "mcp-findings=$mcp_findings"
+  echo "mcp-report=$REPORTS/mcp-report.md"
+  echo "mcp-html=$REPORTS/mcp-report.html"
+  echo "mcp-json=$REPORTS/mcp-report.json"
 } >> "$GITHUB_OUTPUT"
 exit 0

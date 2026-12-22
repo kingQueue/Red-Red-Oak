@@ -51,6 +51,12 @@ on:
       attempts:
         type: number
         default: 4
+      test_cmd:
+        description: >-
+          your test command, run inside the rebuilt image before every rescan and again on the
+          fixed image (with the tests Gemini writes for the libraries it upgrades)
+        type: string
+        default: ""
       redredoak_ref:
         description: Red Red Oak branch, tag or commit to run
         type: string
@@ -165,9 +171,10 @@ jobs:
       contents: write
       actions: read
     outputs:
-      rc: ${{ steps.fix.outputs.rc }}
+      rc: ${{ steps.verify.outputs.rc || steps.fix.outputs.rc }}
     env:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TEST_CMD: ${{ inputs.test_cmd }}
     steps:
       - name: Check this approval step requires a reviewer
         env:
@@ -203,15 +210,29 @@ jobs:
         id: fix
         run: |
           ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
-          extra=""
-          [ "${{ steps.key.outputs.mode }}" = "rules" ] && extra="--rules-only"
+          extra=()
+          [ "${{ steps.key.outputs.mode }}" = "rules" ] && extra+=(--rules-only)
+          [ -n "$TEST_CMD" ] && extra+=(--test-cmd "$TEST_CMD")
           set +e
           python .redredoak/redredoak.py run "$IMAGE" -f "$DOCKERFILE" --context "$ctx" \
             --provider gemini --model "${{ inputs.gemini_model }}" --attempts ${{ inputs.attempts }} \
-            $extra 2>&1 | tee fix.log
+            "${extra[@]}" 2>&1 | tee fix.log
           rc=${PIPESTATUS[0]}
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           echo "RC=$rc" >> "$GITHUB_ENV"
+      - name: Rerun the tests on the fixed image, then rescan to confirm
+        id: verify
+        if: steps.fix.outputs.rc == '0'
+        run: |
+          ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
+          extra=()
+          [ -n "$TEST_CMD" ] && extra+=(--test-cmd "$TEST_CMD")
+          set +e
+          python .redredoak/redredoak.py verify-fix "$IMAGE" --context "$ctx" "${extra[@]}" 2>&1 | tee -a fix.log
+          rc=${PIPESTATUS[0]}
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "RC=$rc" >> "$GITHUB_ENV"
+          [ "$rc" = 0 ] || echo "::error::the fixed image failed its tests or the confirming rescan; the fix is not done"
       - name: Push the changed files to a branch
         id: branch
         env:
@@ -225,7 +246,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$b"
           git add -A -- . ':!.redredoak' ':(exclude,glob)**/.redredoak-backup/**' ':!fix.log'
-          git commit -m "Red Red Oak: repair for $IMAGE (run ${{ github.run_id }}, exit $RC)"
+          verdict="not verified"
+          [ "$RC" = 0 ] && verdict="tests pass on the fixed image, rescan confirmed"
+          git commit -m "Red Red Oak: repair for $IMAGE (run ${{ github.run_id }}, exit $RC)" \
+            -m "Verification: $verdict. Tests for changed libraries: ${FIX_TESTS_DIR:-tests/redredoak}/"
           git push origin "$b"
           echo "name=$b" >> "$GITHUB_OUTPUT"
       - name: Report
@@ -235,10 +259,10 @@ jobs:
           python .redredoak/ci_summary.py fix fix.log "${RC:-2}" "$IMAGE" \
             ${{ inputs.allow_push && '--push-allowed' || '' }} --branch "${{ steps.branch.outputs.name }}"
       - name: Save the fixed image
-        if: steps.fix.outputs.rc == '0'
+        if: steps.verify.outputs.rc == '0'
         run: docker save "$IMAGE" | gzip > fixed.tar.gz
       - uses: actions/upload-artifact@v4
-        if: steps.fix.outputs.rc == '0'
+        if: steps.verify.outputs.rc == '0'
         with:
           name: redredoak-fixed-image${{ inputs.artifact_suffix }}
           path: fixed.tar.gz
