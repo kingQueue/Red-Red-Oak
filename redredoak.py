@@ -64,6 +64,11 @@ DEFAULTS: dict = {
     "fix_allow_code": False,             # also let the model edit application source files
     "fix_smoke_seconds": 8,
     "fix_smoke_cmd": "",                 # command that must exit 0 in the rebuilt image
+    "fix_generate_tests": True,          # model-made library upgrades come with unit + functional tests
+    "fix_tests_dir": "tests/redredoak",  # where those tests are written (inside the build context)
+    "fix_test_attempts": 3,              # tries to get tests that pass on the original image
+    "fix_test_timeout_sec": 600,
+    "fix_test_cmd": "",                  # your own test command, run inside the rebuilt image too
     "ignore": [],                        # [{"id": "CVE-..", "reason": "..", "expires": "YYYY-MM-DD", "image": "glob"}]
 }
 
@@ -744,6 +749,10 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--smoke-cmd", help="command that must exit 0 inside the rebuilt image "
                    "(default: the image's own CMD must keep running)")
     f.add_argument("--no-smoke", action="store_true", help="skip the runtime check")
+    f.add_argument("--test-cmd", help="your test command, run inside every rebuilt image before the "
+                    "rescan (with the generated tests for changed libraries)")
+    f.add_argument("--no-generated-tests", action="store_true",
+                    help="don't have the model write tests for the libraries it upgrades")
     f.add_argument("--rules-only", "--no-ai", dest="rules_only", action="store_true",
                    help="only the rule-based fixes (no AI): no model is contacted")
     f.add_argument("--no-rules", action="store_true",
@@ -771,6 +780,10 @@ def main(argv: list[str] | None = None) -> int:
     rn.add_argument("--attempts", type=int, help="max repair attempts (default: fix_max_attempts)")
     rn.add_argument("--smoke-cmd", help="command that must exit 0 inside the rebuilt image")
     rn.add_argument("--no-smoke", action="store_true", help="skip the runtime check")
+    rn.add_argument("--test-cmd", help="your test command, run inside every rebuilt image before the "
+                    "rescan (with the generated tests for changed libraries)")
+    rn.add_argument("--no-generated-tests", action="store_true",
+                    help="don't have the model write tests for the libraries it upgrades")
     rn.add_argument("--rules-only", "--no-ai", dest="rules_only", action="store_true",
                    help="only the rule-based fixes (no AI): no model is contacted")
     rn.add_argument("--no-rules", action="store_true",
@@ -799,6 +812,7 @@ def main(argv: list[str] | None = None) -> int:
     ci.add_argument("--force", action="store_true", help="replace an existing workflow file")
     ci.set_defaults(fn=cmd_ci_init)
 
+    __import__("fixtests").add_parser(sub)
     aa = sub.add_parser("ai-audit", help="static audit of LLM/agent code (prompt injection, tool "
                         "permissions, secrets in prompts, eval gate, ...) plus malicious/typosquat "
                         "dependency checks; no Docker needed")

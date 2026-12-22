@@ -59,6 +59,16 @@ inputs:
   runtime-check:
     description: run the repaired image to check it still starts (true/false)
     default: "true"
+  test-cmd:
+    description: >-
+      your test command, run inside every rebuilt image before the rescan, and on the fixed image
+      before the confirming rescan (e.g. "python -m unittest discover -s tests")
+    default: ""
+  generated-tests:
+    description: >-
+      when the model upgrades libraries, it also writes unit and functional tests for the code that
+      calls them; the fix counts only when they pass (true/false)
+    default: "true"
   fail-on-blocked:
     description: fail the step when the image still breaks the policy at the end (true/false)
     default: "true"
@@ -256,6 +266,8 @@ runs:
         ALLOW_CODE: ${{ inputs.allow-code-edits }}
         SMOKE_CMD: ${{ inputs.smoke-cmd }}
         RUNTIME_CHECK: ${{ inputs.runtime-check }}
+        TEST_CMD: ${{ inputs.test-cmd }}
+        GENERATED_TESTS: ${{ inputs.generated-tests }}
         SUMMARY: ${{ inputs.job-summary }}
       run: |
         ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
@@ -266,6 +278,8 @@ runs:
           args+=(--attempts "$ATTEMPTS")
           [ -n "$SMOKE_CMD" ] && args+=(--smoke-cmd "$SMOKE_CMD")
           [ "$RUNTIME_CHECK" = false ] && args+=(--no-smoke)
+          [ -n "$TEST_CMD" ] && args+=(--test-cmd "$TEST_CMD")
+          [ "$GENERATED_TESTS" = false ] && args+=(--no-generated-tests)
           [ "$ALLOW_CODE" = true ] && args+=(--allow-code-edits)
           if [ -n "$AI_KEY" ]; then
             case "$AI_PROVIDER" in
@@ -287,6 +301,13 @@ runs:
         set +e
         python "$GITHUB_ACTION_PATH/redredoak.py" "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/redredoak.log"
         rc=${PIPESTATUS[0]}
+        if [ "$MODE" = fix ] && [ "$rc" = 0 ]; then
+          # the fix is done only when the tests pass on the fixed image and a fresh rescan confirms it
+          vargs=(verify-fix "$IMAGE" --context "$ctx")
+          [ -n "$TEST_CMD" ] && vargs+=(--test-cmd "$TEST_CMD")
+          python "$GITHUB_ACTION_PATH/redredoak.py" "${vargs[@]}" 2>&1 | tee -a "$RUNNER_TEMP/redredoak.log"
+          [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+        fi
         set -e
         after="$(git status --porcelain -- . ':(exclude,glob)**/.redredoak-backup/**' 2>/dev/null || true)"
         changed=false

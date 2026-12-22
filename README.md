@@ -57,6 +57,7 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 | `fail-on` | policy (`HIGH`) | lowest blocking severity |
 | `ai-api-key`, `ai-provider`, `ai-model`, `ai-base-url` | none, `gemini` | repair model; `openai` covers any OpenAI-compatible API, also `anthropic` |
 | `attempts`, `smoke-cmd`, `runtime-check` | `4`, none, `true` | repair limits and the "still starts" check |
+| `test-cmd`, `generated-tests` | none, `true` | your test command, and model-written tests for upgraded libraries; both run before every rescan and again on the fixed image |
 | `allow-code-edits` | `false` | let the model also edit app source files, for fixes that need a code change (e.g. an import the patched library removed) |
 | `fail-on-blocked`, `job-summary` | `true`, `true` | |
 | `ai-audit` | `false` | also run the AI audit in `scan` / `fix` mode |
@@ -269,16 +270,49 @@ Rules first, then a model for what is left, and the scanner proves every repair 
    (requirements.txt, package.json, go.mod, pom.xml, …), the OS and its end-of-life status,
    the image's layer history, and the findings grouped by package with their fixed versions.
 5. Apply its edits. It may only change the files it was given, inside the build context.
-6. `docker build --pull` to a candidate tag and check that it still runs (see Runtime check),
-   then rescan it and compare against the original: which CVEs are gone, which are still
-   there, and which are new.
-7. If the candidate passes, retag it as the original image and keep the edits. If it made
+6. **Tests for changed libraries.** When the model's edit changes library versions (a raised
+   pin, a conflict it resolved, a new constraint), it also writes unit **and** functional tests
+   for every place the repository's code calls those libraries ([below](#tests-for-dependency-repairs)).
+   The tests must first pass on the **original** image, so they describe today's behaviour.
+7. `docker build --pull` to a candidate tag and check that it still runs (see Runtime check),
+   run the tests on it (the generated ones and your `--test-cmd`), and **only when they pass**
+   rescan it and compare against the original: which CVEs are gone, which are still there, and
+   which are new. A candidate that breaks the tests is undone and the model gets the failing
+   test output.
+8. If the candidate passes, retag it as the original image and keep the edits. If it made
    progress, keep the edits and loop with what's left. If the build failed or nothing got
    better, undo that attempt and give the model the error as feedback.
 
 Originals are backed up to `<context>/.redredoak-backup/<timestamp>/`, the kept changes are
 printed as a diff, and a `fix-*.json` report is saved next to the scan reports.
-Exit code 0 means every blocking finding is verified gone.
+Exit code 0 means every blocking finding is verified gone and, when libraries changed, their
+tests pass. `[UNTESTED]` (exit 1) means the findings are gone but no tests that pass on the
+original image could be written for the changed libraries, so the fix isn't counted as done.
+
+### Tests for dependency repairs
+
+When a model repair moves library versions, Red Red Oak:
+
+1. works out which libraries changed from the manifests (`requirements*.txt`, `pyproject.toml`,
+   `package.json`, lockfiles) and finds every import and use of them in your code;
+2. asks the same model for **unit tests** (each call site, exact assertions) and **functional
+   tests** (the code path end to end through the app's entry point: a test client, `main()`, a
+   handler), using only `unittest`/`unittest.mock` (Python) or `node:test` (JavaScript), with
+   network, databases and model APIs mocked, written to `tests/redredoak/` (`fix_tests_dir`);
+3. runs them in the **original** image (no network). If they fail there they are wrong, so the
+   model gets the output and rewrites them (up to `fix_test_attempts`, default 3);
+4. runs them, plus your own `--test-cmd` / `fix_test_cmd`, in every candidate image **before**
+   its rescan. A failure reverts the edit;
+5. keeps the tests with the fix: they are in the diff and in the fix branch, so the pull request
+   carries them and your CI keeps running them.
+
+In CI (the action's `fix` mode and the `scan-gate` workflow) the fixed image is then checked once
+more with `redredoak.py verify-fix IMAGE --context DIR`: the tests are rerun on the fixed image,
+**then** it is rescanned to confirm. The fix branch is marked verified, and the fixed image is
+offered for push, only when both pass. `--no-generated-tests` (or `"fix_generate_tests": false`,
+action input `generated-tests: false`) turns test writing off; `--test-cmd` / `test-cmd` /
+`test_cmd` adds your own suite. Rule-only fixes never contact a model, so they run your
+`--test-cmd` and any tests already in `tests/redredoak/`, but write none.
 
 **Choosing the model:** local by default, or any cloud API with a key. Flags override the
 config for one run; `fix_provider`, `fix_model`, `fix_base_url` and `fix_api_key_env` in the
@@ -731,6 +765,7 @@ python test_ci.py
 python test_aiaudit.py
 python test_owasp.py
 python test_mcp.py        # one test also runs the real Cisco scanner when it is installed
+python test_fixtests.py   # generated tests for dependency repairs, run for real
 ```
 All offline: no Docker, model or network needed. The live model evaluation is separate (see
 above).
