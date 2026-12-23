@@ -64,7 +64,8 @@ RULES: dict[str, tuple[str, str, str, str]] = {
     "AI006": ("reliability", "eval-gate",
               "Prompt or model changed but no passing eval run",
               "Run the eval suite on every prompt/model change and record the result in the file "
-              "named by eval.results in .redredoak-ai.json, with a score at or above eval.threshold."),
+              "named by eval.results in .redredoak-ai.json, with a score at or above eval.threshold. "
+              "With no eval data at all the gate is skipped (set require_eval to enforce it)."),
     "AI007": ("reliability", "version-pinning",
               "Floating model alias, unset temperature or inline prompt",
               "Pin an exact model version or dated snapshot, set temperature explicitly in "
@@ -113,6 +114,7 @@ DEFAULTS: dict = {
     "tools": None,               # {"name": {"scope": "read", "approval": false}} ; None = no allowlist
     "models": None,              # [{"name": ..., "provider": ..., "version": ..., "data": [...]}]
     "eval": None,                # {"results": "evals/results.json", "threshold": 0.8, "metric": "score"}
+    "require_eval": False,       # True: a prompt/model change with no eval data fails (AI006); default skips
     "prompt_growth_pct": 25,
     "prompt_growth_min_tokens": 50,
     "max_prompt_tokens": 8000,
@@ -1215,6 +1217,7 @@ class Auditor:
         self.supply: dict = {}
         self._url_names: set[str] | None = None
         self._url_names_done = False
+        self.eval_gate: dict = {"status": "off", "reason": "no --changed-from: the eval gate needs a diff"}
 
     # ---- collection
 
@@ -1439,9 +1442,16 @@ class Auditor:
                     relevant.append(rel)
         self.changed_prompts = relevant
         if not relevant:
+            self.eval_gate = {"status": "not needed", "reason": f"no prompt or model change vs {ref}"}
             return
         ok, why = self.eval_evidence(changed, relevant)
-        if not ok:
+        if ok == "missing" and not self.cfg.get("require_eval"):
+            self.eval_gate = {"status": "skipped", "reason": why}
+            self.notes.append(f"eval gate skipped: {why}. {len(relevant)} prompt/model change(s) were not "
+                              "evaluated; set require_eval to make this fail")
+            return
+        self.eval_gate = {"status": "passed" if ok is True else "failed", "reason": why}
+        if ok is not True:
             for rel in relevant:
                 self.add("AI006", rel, 1, f"prompt/model change (vs {ref}) with no passing eval run: {why}",
                          "HIGH")
@@ -1467,14 +1477,17 @@ class Auditor:
             self.add("AI010", rel, line, f"`{name}` grew {pct:.0f}% ({o} -> {n} tokens) vs "
                      f"{self.changed_from}; limit {self.cfg['prompt_growth_pct']}%", "MEDIUM")
 
-    def eval_evidence(self, changed, relevant) -> tuple[bool, str]:
+    def eval_evidence(self, changed, relevant) -> tuple[bool | str, str]:
+        """(True, "") when a fresh passing result exists, ("missing", why) when there is no eval
+        data at all (no suite configured, or no results file / an empty one), (False, why) when the
+        data exists but fails: invalid, below the threshold or older than the change."""
         ev = self.cfg.get("eval")
         if not isinstance(ev, dict) or not ev.get("results"):
-            return False, "no eval suite configured (set eval.results in .redredoak-ai.json)"
+            return "missing", "no eval suite configured (set eval.results in .redredoak-ai.json)"
         rel = str(ev["results"])
         path = self.root / rel
-        if not path.exists():
-            return False, f"eval results file {rel} not found (did the eval suite run?)"
+        if not path.exists() or path.stat().st_size == 0:
+            return "missing", f"no eval results recorded ({rel} not found or empty)"
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -1569,7 +1582,8 @@ class Auditor:
                        "approval": t["gated"], "audit_log": t["logged"]} for t in self.tools.values()],
             "prompts": self.prompts, "changed_from": self.changed_from,
             "changed_prompt_files": getattr(self, "changed_prompts", []),
-            "supply_chain": self.supply, "notes": self.notes, "owasp": None, "mcp": None,
+            "supply_chain": self.supply, "notes": self.notes, "eval_gate": self.eval_gate,
+            "owasp": None, "mcp": None,
         }
 
     def finish(self) -> dict:
@@ -1630,6 +1644,9 @@ def format_text(r: dict, verbose: bool = False) -> str:
     if sc:
         out.append(f"supply chain: {sc.get('packages', 0)} package(s) from {len(sc.get('sources', []))} "
                    f"file(s); OSV {sc.get('osv', 'off')}")
+    eg = r.get("eval_gate") or {}
+    if eg.get("status") not in (None, "off"):
+        out.append(f"eval gate: {eg['status']}" + (f" ({eg['reason']})" if eg.get("reason") else ""))
     out.append(f"[{'BLOCKED' if r['blocking'] else 'PASS'}] {r['blocking']} blocking finding(s)")
     shown = r["findings"] if verbose else r["findings"][:60]
     for f in shown:
@@ -1701,6 +1718,12 @@ def to_markdown(r: dict) -> str:
     out = [f"## {icon} Red Red Oak AI audit: {'BLOCKED' if r['blocking'] else 'PASS'}", "",
            f"{r['files_scanned']} file(s) scanned, {len(r['findings'])} finding(s), "
            f"{r['blocking']} blocking (fail on {r['fail_on']}).", ""]
+    eg = r.get("eval_gate") or {}
+    if eg.get("status") == "skipped":
+        out += [f"Eval gate skipped: {eg['reason']}. Prompt/model changes were not evaluated "
+                "(set `require_eval` to make this fail).", ""]
+    elif eg.get("status") in ("passed", "failed"):
+        out += [f"Eval gate {eg['status']}" + (f": {eg['reason']}" if eg.get("reason") else "") + ".", ""]
     if r["findings"]:
         out += ["| Severity | Rule | Where | Finding |", "|---|---|---|---|"]
         for f in r["findings"][:50]:
@@ -1763,6 +1786,8 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-mcp-registry", action="store_true", help="don't look MCP servers up in the official MCP Registry")
     p.add_argument("--mcp-connect-remote", action="store_true",
                    help="let the Cisco MCP Scanner connect to the remote (https) MCP servers the code calls")
+    p.add_argument("--require-eval", action="store_true",
+                   help="fail a prompt/model change that has no eval data (default: skip the eval gate)")
     p.add_argument("--container-status", metavar="STATUS",
                    help="result of the container scan (pass, blocked, fixed, not-fixed) for A03/LLM04 of the "
                         "OWASP report")
@@ -1790,6 +1815,8 @@ def cmd_ai_audit(a, cfg: dict | None = None) -> int:
             m["mcp_registry"] = False
         if getattr(a, "mcp_connect_remote", False):
             m["mcp_connect_remote"] = True
+        if getattr(a, "require_eval", False):
+            m["require_eval"] = True
         r = audit(root, m, a.changed_from, container=getattr(a, "container_status", None))
     except AuditError as e:
         print(f"[ERROR] {e}", file=sys.stderr)

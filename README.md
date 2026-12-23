@@ -57,12 +57,14 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 | `fail-on` | policy (`HIGH`) | lowest blocking severity |
 | `ai-api-key`, `ai-provider`, `ai-model`, `ai-base-url` | none, `gemini` | repair model; `openai` covers any OpenAI-compatible API, also `anthropic` |
 | `attempts`, `smoke-cmd`, `runtime-check` | `4`, none, `true` | repair limits and the "still starts" check |
+| `test-cmd`, `generated-tests` | none, `true` | your test command, and model-written tests for upgraded libraries; both run before every rescan and again on the fixed image |
 | `allow-code-edits` | `false` | let the model also edit app source files, for fixes that need a code change (e.g. an import the patched library removed) |
 | `fail-on-blocked`, `job-summary` | `true`, `true` | |
 | `ai-audit` | `false` | also run the AI audit in `scan` / `fix` mode |
 | `ai-audit-path`, `ai-manifest` | `.`, `.redredoak-ai.json` there | folder to audit, policy file |
 | `ai-changed-from` | PR base / commit before the push | ref for the eval gate and prompt growth; `none` turns them off |
 | `ai-fail-on`, `ai-osv` | manifest (`HIGH`), `true` | lowest blocking AI-audit severity; OSV malicious-package lookup |
+| `ai-require-eval` | `false` | fail a prompt/model change that has no eval data; by default the eval gate is skipped (output `ai-eval-gate`) |
 | `mcp-audit`, `mcp-scanner`, `mcp-registry` | `true`, `true`, `true` | check the MCP servers the code calls ([MCP server report](#mcp-server-report-the-third-report)): our rules, Cisco AI Defense MCP Scanner, official MCP Registry |
 | `mcp-connect-remote` | `false` | also let the Cisco scanner connect to remote https MCP servers |
 | `mcp-scanner-api-key`, `mcp-scanner-llm-key`, `mcp-scanner-llm-model`, `mcp-scanner-llm-base-url` | none | optional, from secrets: Cisco AI Defense API analyzer; LLM analyzer and sandboxed npm/PyPI package scans |
@@ -269,16 +271,49 @@ Rules first, then a model for what is left, and the scanner proves every repair 
    (requirements.txt, package.json, go.mod, pom.xml, …), the OS and its end-of-life status,
    the image's layer history, and the findings grouped by package with their fixed versions.
 5. Apply its edits. It may only change the files it was given, inside the build context.
-6. `docker build --pull` to a candidate tag and check that it still runs (see Runtime check),
-   then rescan it and compare against the original: which CVEs are gone, which are still
-   there, and which are new.
-7. If the candidate passes, retag it as the original image and keep the edits. If it made
+6. **Tests for changed libraries.** When the model's edit changes library versions (a raised
+   pin, a conflict it resolved, a new constraint), it also writes unit **and** functional tests
+   for every place the repository's code calls those libraries ([below](#tests-for-dependency-repairs)).
+   The tests must first pass on the **original** image, so they describe today's behaviour.
+7. `docker build --pull` to a candidate tag and check that it still runs (see Runtime check),
+   run the tests on it (the generated ones and your `--test-cmd`), and **only when they pass**
+   rescan it and compare against the original: which CVEs are gone, which are still there, and
+   which are new. A candidate that breaks the tests is undone and the model gets the failing
+   test output.
+8. If the candidate passes, retag it as the original image and keep the edits. If it made
    progress, keep the edits and loop with what's left. If the build failed or nothing got
    better, undo that attempt and give the model the error as feedback.
 
 Originals are backed up to `<context>/.redredoak-backup/<timestamp>/`, the kept changes are
 printed as a diff, and a `fix-*.json` report is saved next to the scan reports.
-Exit code 0 means every blocking finding is verified gone.
+Exit code 0 means every blocking finding is verified gone and, when libraries changed, their
+tests pass. `[UNTESTED]` (exit 1) means the findings are gone but no tests that pass on the
+original image could be written for the changed libraries, so the fix isn't counted as done.
+
+### Tests for dependency repairs
+
+When a model repair moves library versions, Red Red Oak:
+
+1. works out which libraries changed from the manifests (`requirements*.txt`, `pyproject.toml`,
+   `package.json`, lockfiles) and finds every import and use of them in your code;
+2. asks the same model for **unit tests** (each call site, exact assertions) and **functional
+   tests** (the code path end to end through the app's entry point: a test client, `main()`, a
+   handler), using only `unittest`/`unittest.mock` (Python) or `node:test` (JavaScript), with
+   network, databases and model APIs mocked, written to `tests/redredoak/` (`fix_tests_dir`);
+3. runs them in the **original** image (no network). If they fail there they are wrong, so the
+   model gets the output and rewrites them (up to `fix_test_attempts`, default 3);
+4. runs them, plus your own `--test-cmd` / `fix_test_cmd`, in every candidate image **before**
+   its rescan. A failure reverts the edit;
+5. keeps the tests with the fix: they are in the diff and in the fix branch, so the pull request
+   carries them and your CI keeps running them.
+
+In CI (the action's `fix` mode and the `scan-gate` workflow) the fixed image is then checked once
+more with `redredoak.py verify-fix IMAGE --context DIR`: the tests are rerun on the fixed image,
+**then** it is rescanned to confirm. The fix branch is marked verified, and the fixed image is
+offered for push, only when both pass. `--no-generated-tests` (or `"fix_generate_tests": false`,
+action input `generated-tests: false`) turns test writing off; `--test-cmd` / `test-cmd` /
+`test_cmd` adds your own suite. Rule-only fixes never contact a model, so they run your
+`--test-cmd` and any tests already in `tests/redredoak/`, but write none.
 
 **Choosing the model:** local by default, or any cloud API with a key. Flags override the
 config for one run; `fix_provider`, `fix_model`, `fix_base_url` and `fix_api_key_env` in the
@@ -379,7 +414,7 @@ codes: 0 pass, 1 blocked (a finding at or above `fail_on`), 2 error. Reports: `a
 | `AI003` secret-in-prompt | security | API keys, tokens, private keys, credentials in URLs, internal URLs, SSNs, card numbers, emails and phone numbers in prompt files and prompt strings (values are masked in reports) | CRITICAL / HIGH / MEDIUM |
 | `AI004` unvalidated-return-path | security | tool or API results returned to the model (`role: tool`, `tool_result`, `ToolMessage`) without schema validation | MEDIUM |
 | `AI005` excessive-agency | security | agent loops that call a model with no step cap, token/cost budget or timeout (`while True`, `while not done`, `itertools.count()`), and `max_iterations=None` | HIGH |
-| `AI006` eval-gate | reliability | with `--changed-from`: prompts, inline prompt strings or model names changed but no passing, fresh eval results | HIGH |
+| `AI006` eval-gate | reliability | with `--changed-from`: prompts, inline prompt strings or model names changed and the eval results fail, are invalid or are stale. With no eval data at all the gate is skipped unless `require_eval` is set | HIGH |
 | `AI007` version-pinning | reliability | `latest`/`-exp`/`-preview` model aliases, undated OpenAI aliases, model calls with no temperature, long prompts edited inline in code | MEDIUM / LOW |
 | `AI008` structured-output | reliability | model output parsed with regex, `split`, `json.loads` without a schema, or `eval` | MEDIUM / HIGH |
 | `AI009` fallback-path | reliability | model calls with no timeout and no try/except, retry decorator or fallback model | MEDIUM |
@@ -537,6 +572,7 @@ allowlist, the model inventory and the eval gate. Everything is optional:
      "data": ["support tickets", "de-identified PHI"]}
   ],
   "eval": {"results": "evals/results.json", "threshold": 0.9, "metric": "score"},
+  "require_eval": false,
   "prompt_growth_pct": 25,
   "max_prompt_tokens": 8000,
   "exclude": ["vendor/*"],
@@ -549,6 +585,11 @@ allowlist, the model inventory and the eval gate. Everything is optional:
 - The eval gate passes when the results file has `score` (or `pass_rate`, or `passed`/`total`)
   at or above `threshold` and is fresh: changed in the same diff, newer than the prompt change,
   or recording the current commit in `commit`. Run your evals first, then the audit.
+- No eval data (no `eval` section, or no results file yet, or an empty one) skips the gate: the
+  run is not failed, and the report says the gate was skipped and which changes went unevaluated.
+  Results that exist but fail, don't parse or are older than the change still fail the run. Set
+  `"require_eval": true` (or `ai-require-eval: true`, or `--require-eval`) to fail on missing data
+  too. The action output `ai-eval-gate` is `passed`, `failed`, `skipped`, `not-needed` or `off`.
 - `ai-inventory.json` lists every model (provider, version, files, data classes it touches) and
   every tool (capabilities, approval, audit logging): evidence for NIST AI RMF (Map / Govern)
   and ISO/IEC 42001 AI system inventories, regenerated on every run.
@@ -670,6 +711,11 @@ and prints the setup steps. Commit and push it. On every push to `develop`, `mai
    above. With several Dockerfiles each image gets its own name (`app`, `app-services-api`,
    ...), its own artifacts and its own fix branch.
 
+The scanned and fixed images are kept as artifacts for 7 days. An approval given later still
+works for **fix**: it rebuilds the image from the same commit (the fix rescans everything it
+builds) and notes that in the summary. A **push** approval never pushes an image nobody scanned,
+so after 7 days it stops with "artifact has expired": re-run all jobs, then approve again.
+
 Each app repository needs its own `redredoak-fix` and `redredoak-push` environments with a
 required reviewer (step 1 above). The Gemini key and the registry settings are optional. Without
 `REGISTRY_IMAGE` the images are named after the repository and are never pushed.
@@ -731,6 +777,7 @@ python test_ci.py
 python test_aiaudit.py
 python test_owasp.py
 python test_mcp.py        # one test also runs the real Cisco scanner when it is installed
+python test_fixtests.py   # generated tests for dependency repairs, run for real
 ```
 All offline: no Docker, model or network needed. The live model evaluation is separate (see
 above).

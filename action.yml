@@ -59,6 +59,16 @@ inputs:
   runtime-check:
     description: run the repaired image to check it still starts (true/false)
     default: "true"
+  test-cmd:
+    description: >-
+      your test command, run inside every rebuilt image before the rescan, and on the fixed image
+      before the confirming rescan (e.g. "python -m unittest discover -s tests")
+    default: ""
+  generated-tests:
+    description: >-
+      when the model upgrades libraries, it also writes unit and functional tests for the code that
+      calls them; the fix counts only when they pass (true/false)
+    default: "true"
   fail-on-blocked:
     description: fail the step when the image still breaks the policy at the end (true/false)
     default: "true"
@@ -85,6 +95,12 @@ inputs:
   ai-fail-on:
     description: lowest AI-audit severity that blocks (CRITICAL, HIGH, MEDIUM, LOW). Empty = the manifest's (HIGH)
     default: ""
+  ai-require-eval:
+    description: >-
+      fail a prompt/model change that has no eval data (true/false). Default false: with no eval
+      suite or no recorded results the eval gate (AI006) is skipped and noted; failing or stale
+      results still fail the run
+    default: "false"
   ai-osv:
     description: look dependencies up in OSV's malicious-package data (true/false; false = bundled list only)
     default: "true"
@@ -143,6 +159,9 @@ outputs:
   ai-blocking:
     description: number of those at or above ai-fail-on
     value: ${{ steps.ai.outputs.blocking }}
+  ai-eval-gate:
+    description: eval gate result - passed, failed, skipped (no eval data), not-needed (no prompt/model change) or off (no diff)
+    value: ${{ steps.ai.outputs.eval-gate }}
   ai-sarif:
     description: SARIF file of the AI audit, for github/codeql-action/upload-sarif
     value: ${{ steps.ai.outputs.sarif }}
@@ -256,6 +275,8 @@ runs:
         ALLOW_CODE: ${{ inputs.allow-code-edits }}
         SMOKE_CMD: ${{ inputs.smoke-cmd }}
         RUNTIME_CHECK: ${{ inputs.runtime-check }}
+        TEST_CMD: ${{ inputs.test-cmd }}
+        GENERATED_TESTS: ${{ inputs.generated-tests }}
         SUMMARY: ${{ inputs.job-summary }}
       run: |
         ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
@@ -266,6 +287,8 @@ runs:
           args+=(--attempts "$ATTEMPTS")
           [ -n "$SMOKE_CMD" ] && args+=(--smoke-cmd "$SMOKE_CMD")
           [ "$RUNTIME_CHECK" = false ] && args+=(--no-smoke)
+          [ -n "$TEST_CMD" ] && args+=(--test-cmd "$TEST_CMD")
+          [ "$GENERATED_TESTS" = false ] && args+=(--no-generated-tests)
           [ "$ALLOW_CODE" = true ] && args+=(--allow-code-edits)
           if [ -n "$AI_KEY" ]; then
             case "$AI_PROVIDER" in
@@ -287,6 +310,13 @@ runs:
         set +e
         python "$GITHUB_ACTION_PATH/redredoak.py" "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/redredoak.log"
         rc=${PIPESTATUS[0]}
+        if [ "$MODE" = fix ] && [ "$rc" = 0 ]; then
+          # the fix is done only when the tests pass on the fixed image and a fresh rescan confirms it
+          vargs=(verify-fix "$IMAGE" --context "$ctx")
+          [ -n "$TEST_CMD" ] && vargs+=(--test-cmd "$TEST_CMD")
+          python "$GITHUB_ACTION_PATH/redredoak.py" "${vargs[@]}" 2>&1 | tee -a "$RUNNER_TEMP/redredoak.log"
+          [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+        fi
         set -e
         after="$(git status --porcelain -- . ':(exclude,glob)**/.redredoak-backup/**' 2>/dev/null || true)"
         changed=false
@@ -333,6 +363,7 @@ runs:
         OWASP_PR_COMMENT: ${{ inputs.owasp-pr-comment }}
         MCP: ${{ inputs.mcp-audit }}
         MCP_REGISTRY: ${{ inputs.mcp-registry }}
+        REQUIRE_EVAL: ${{ inputs.ai-require-eval }}
         MCP_CONNECT_REMOTE: ${{ inputs.mcp-connect-remote }}
         MCP_SCANNER_API_KEY: ${{ inputs.mcp-scanner-api-key }}
         MCP_SCANNER_LLM_API_KEY: ${{ inputs.mcp-scanner-llm-key }}

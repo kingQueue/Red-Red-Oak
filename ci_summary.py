@@ -31,7 +31,7 @@ def remaining_block(log: str) -> str:
 
 def headline(log: str) -> str:
     for l in log.splitlines():
-        if re.match(r"^\[(PASS|BLOCKED|FIXED|PARTIAL|FAILED)\]", l.strip()):
+        if re.match(r"^\[(PASS|BLOCKED|FIXED|PARTIAL|FAILED|UNTESTED)\]", l.strip()):
             return l.strip()
     m = re.search(r"^\s*(\d+) blocking finding\(s\)", log, re.M)
     return f"{m.group(1)} blocking finding(s)" if m else ""
@@ -40,6 +40,24 @@ def headline(log: str) -> str:
 def diff_block(log: str) -> str:
     m = re.search(r"Changes kept \(review before committing\):\n(.*?)\nbackup:", log, re.S)
     return m.group(1).strip() if m else ""
+
+
+def tests_block(log: str) -> list[str]:
+    """The tests part of a fix: what was written, the original/repaired runs, and verify-fix's result."""
+    lines, out, take = log.splitlines(), [], False
+    for l in lines:
+        if l.startswith("Tests for the changed libraries:"):
+            out.append(l.strip())
+            take = True
+            continue
+        if take and l.startswith("  ") and not l.startswith("   "):
+            out.append(l.strip())
+            continue
+        take = False
+        st = l.strip()
+        if re.match(r"^(PASSED|FAILED): \d+ test", st) or re.match(r"^\[(VERIFIED|FAILED|BLOCKED)\] (tests|the tests)", st):
+            out.append(("verify-fix: " if not st.startswith("[") else "") + st)
+    return out
 
 
 def fixed_by(log: str) -> str:
@@ -60,10 +78,10 @@ def render(mode: str, log: str, rc: int, image: str, push_allowed: bool, branch:
     out = [f"## Red Red Oak {'scan' if mode == 'scan' else 'fix + rescan'}: `{image}`", ""]
     if rc == 0:
         status = "PASS: meets the vulnerability policy" if mode == "scan" else \
-                 "FIXED: every blocking finding is verified gone after the rescan"
+                 "FIXED: the tests pass on the fixed image and the rescan confirms every blocking finding is gone"
     elif rc == 1:
         status = "BLOCKED: fails the vulnerability policy" if mode == "scan" else \
-                 "NOT FIXED: findings remain after the rescan"
+                 "NOT FIXED: findings remain, or the tests for the changed libraries do not pass"
     else:
         status = f"ERROR (exit {rc}): see the job log"
     out += [f"**{status}**", ""]
@@ -74,6 +92,9 @@ def render(mode: str, log: str, rc: int, image: str, push_allowed: bool, branch:
         who = fixed_by(log)
         if who:
             out += [f"Fixed by: {who}", ""]
+        t = tests_block(log)
+        if t:
+            out += ["### Tests (run before every rescan)", ""] + [f"- {x}" for x in t] + [""]
         d = diff_block(log)
         if d:
             out += ["### Changes made (verified by rebuild + rescan)", "", "```diff", d, "```", ""]

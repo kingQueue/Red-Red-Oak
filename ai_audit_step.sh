@@ -75,6 +75,7 @@ args=("$HERE/aiaudit.py" "${AUDIT_PATH:-.}" --out "$REPORTS" --json)
 [ "${MCP:-true}" = false ] && args+=(--no-mcp)
 [ "${MCP_REGISTRY:-true}" = false ] && args+=(--no-mcp-registry)
 [ "${MCP_CONNECT_REMOTE:-false}" = true ] && args+=(--mcp-connect-remote)
+[ "${REQUIRE_EVAL:-false}" = true ] && args+=(--require-eval)
 
 python3 "${args[@]}" > "$REPORTS/ai-audit.stdout.json"
 rc=$?
@@ -114,14 +115,15 @@ for n in r.get("notes", []):
     print(f"note: {n}")
 PY
 case "$rc" in 0) status=pass ;; 1) status=blocked ;; *) status=error ;; esac
-read -r findings blocking owasp_status owasp_failing mcp_status mcp_servers mcp_findings < <(python3 -c '
+read -r findings blocking owasp_status owasp_failing mcp_status mcp_servers mcp_findings eval_gate < <(python3 -c '
 import json,sys
 try:
     r=json.load(open(sys.argv[1])); o=r.get("owasp") or {}; m=r.get("mcp") or {}
     print(len(r["findings"]), r["blocking"], o.get("status", "none"), ",".join(o.get("failing", [])) or "-",
-          m.get("status", "off"), len(m.get("servers", [])), len(m.get("findings", [])))
+          m.get("status", "off"), len(m.get("servers", [])), len(m.get("findings", [])),
+          (r.get("eval_gate") or {}).get("status", "off").replace(" ", "-"))
 except Exception:
-    print(0, 0, "none", "-", "off", 0, 0)' "$REPORTS/ai-audit.stdout.json")
+    print(0, 0, "none", "-", "off", 0, 0, "off")' "$REPORTS/ai-audit.stdout.json")
 [ "$owasp_failing" = - ] && owasp_failing=""
 if [ "${OWASP_PR_COMMENT:-false}" = true ] && [ -f "$REPORTS/owasp-report.md" ]; then
   python3 "$HERE/pr_comment.py" "$REPORTS" || true
@@ -132,6 +134,7 @@ fi
   echo "findings=$findings"
   echo "blocking=$blocking"
   echo "sarif=$REPORTS/ai-audit.sarif"
+  echo "eval-gate=$eval_gate"
   echo "owasp-status=$owasp_status"
   echo "owasp-failing=$owasp_failing"
   echo "owasp-report=$REPORTS/owasp-report.md"
