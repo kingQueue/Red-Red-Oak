@@ -51,6 +51,33 @@ class AccessControl(unittest.TestCase):  # A01
                                   "def helper(path):\n    return open(path).read()\n"})
         self.assertEqual(hits(ok, "WEB002"), [])
 
+    def test_web001_skips_django_views_no_urlconf_routes(self):
+        views = ("from rest_framework.decorators import api_view\n"
+                 "@api_view(['POST'])\ndef live(request):\n    db.save(request.data)\n"
+                 "@api_view(['POST'])\ndef dead(request):\n    db.save(request.data)\n")
+        urls = ("from django.urls import path\nfrom app import views\n"
+                "urlpatterns = [path('live', views.live)]\n")
+        r = run({"app/views.py": views, "app/urls.py": urls})
+        self.assertEqual([f["line"] for f in hits(r, "WEB001")], [3])
+        # without any urls.py nothing is known about routing: every view still counts
+        r = run({"app/views.py": views})
+        self.assertEqual(len(hits(r, "WEB001")), 2)
+
+    def test_web002_file_response_with_file_object_or_path(self):
+        dj = ("from io import BytesIO\nfrom django.http import FileResponse\n"
+              "from rest_framework.decorators import api_view\n"
+              "@api_view(['GET'])\ndef doc(request, doc_id):\n"
+              "    pdf = render(Doc.objects.get(pk=doc_id))\n"
+              "    return FileResponse(BytesIO(pdf), filename=f'doc-{doc_id}.pdf')\n"
+              "@api_view(['GET'])\ndef doc2(request, doc_id):\n"
+              "    buf = BytesIO(render(doc_id))\n    return FileResponse(buf)\n")
+        self.assertEqual(hits(run({"v.py": dj}), "WEB002"), [])
+        star = ("from fastapi import FastAPI\nfrom starlette.responses import FileResponse\n"
+                "app = FastAPI()\n@app.get('/f/{name}')\ndef f(name: str):\n"
+                "    return FileResponse('/srv/' + name)\n"
+                "@app.get('/g/{name}')\ndef g(name: str):\n    return FileResponse(open(name, 'rb'))\n")
+        self.assertEqual({f["line"] for f in hits(run({"s.py": star}), "WEB002")}, {6, 9})
+
     def test_web003_ssrf(self):
         bad = run({"a.py": ROUTE + "import requests\n@app.route('/p')\ndef p():\n    u = request.args['u']\n"
                                    "    return requests.get(u, timeout=3).text\n"})
