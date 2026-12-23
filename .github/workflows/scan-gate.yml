@@ -118,7 +118,7 @@ jobs:
         with:
           name: redredoak-image${{ inputs.artifact_suffix }}
           path: image.tar.gz
-          retention-days: 3
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -149,9 +149,17 @@ jobs:
             || { echo "::error::Environment $ENV_NAME has no required reviewers, so this step would run without your approval. Add a reviewer in Settings > Environments > $ENV_NAME, then re-run."; exit 1; }
           rm env.json
       - uses: actions/download-artifact@v4
+        continue-on-error: true   # expired after a late approval: the next step stops with a clear error
         with:
           name: redredoak-image${{ inputs.artifact_suffix }}
-      - run: gunzip -c image.tar.gz | docker load
+      - name: Load the scanned image
+        run: |
+          if [ ! -s image.tar.gz ]; then
+            echo "::error::The scanned image artifact has expired (this approval came after it was deleted), so nothing was pushed. Re-run all jobs of this run so the image is rebuilt and rescanned, then approve the push again."
+            echo "- Nothing pushed: the scanned image had expired. Re-run all jobs, then approve again." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          gunzip -c image.tar.gz | docker load
       - uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
@@ -203,9 +211,19 @@ jobs:
         with:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
+        continue-on-error: true   # expired after a late approval: the next step rebuilds it
         with:
           name: redredoak-image${{ inputs.artifact_suffix }}
-      - run: gunzip -c image.tar.gz | docker load && rm image.tar.gz
+      - name: Load the scanned image (rebuild it if the artifact expired)
+        run: |
+          if [ -s image.tar.gz ]; then
+            gunzip -c image.tar.gz | docker load && rm image.tar.gz
+          else
+            ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
+            echo "::warning::The scanned image artifact has expired (this approval came after it was deleted). Rebuilding $IMAGE from $GITHUB_SHA; the fix rescans it, so nothing unscanned is used."
+            echo "- The scanned image had expired, so it was rebuilt from \`$GITHUB_SHA\` and rescanned." >> "$GITHUB_STEP_SUMMARY"
+            docker build -f "$DOCKERFILE" -t "$IMAGE" "$ctx"
+          fi
       - name: Fix (rules first, Gemini only for what is left), rebuild, rescan, verify
         id: fix
         run: |
@@ -266,7 +284,7 @@ jobs:
         with:
           name: redredoak-fixed-image${{ inputs.artifact_suffix }}
           path: fixed.tar.gz
-          retention-days: 3
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -274,6 +292,7 @@ jobs:
           path: |
             .redredoak/reports/
             fix.log
+          if-no-files-found: ignore
           retention-days: 30
 
   push-fixed:
@@ -297,9 +316,17 @@ jobs:
             || { echo "::error::Environment $ENV_NAME has no required reviewers, so this step would run without your approval. Add a reviewer in Settings > Environments > $ENV_NAME, then re-run."; exit 1; }
           rm env.json
       - uses: actions/download-artifact@v4
+        continue-on-error: true   # expired after a late approval: the next step stops with a clear error
         with:
           name: redredoak-fixed-image${{ inputs.artifact_suffix }}
-      - run: gunzip -c fixed.tar.gz | docker load
+      - name: Load the fixed image
+        run: |
+          if [ ! -s fixed.tar.gz ]; then
+            echo "::error::The fixed image artifact has expired (this approval came after it was deleted), so nothing was pushed. Re-run all jobs of this run so the image is rebuilt and rescanned, then approve the push again."
+            echo "- Nothing pushed: the fixed image had expired. Re-run all jobs, then approve again." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          gunzip -c fixed.tar.gz | docker load
       - uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
