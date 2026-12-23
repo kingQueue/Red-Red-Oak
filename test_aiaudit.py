@@ -336,11 +336,33 @@ class AI006EvalGate(unittest.TestCase):
     def audit(self, manifest=None):
         return run({}, manifest, changed_from="HEAD", root=self.root)
 
-    def test_prompt_change_without_eval_suite(self):
+    def test_no_eval_suite_skips_the_gate(self):
         (self.root / "prompts/system.txt").write_text("You are helpful and terse.\n")
-        f = hits(self.audit(), "AI006", "HIGH")
+        r = self.audit()
+        self.assertEqual(hits(r, "AI006"), [])
+        self.assertEqual(r["eval_gate"]["status"], "skipped")
+        self.assertIn("no eval suite configured", r["eval_gate"]["reason"])
+        self.assertTrue(any(n.startswith("eval gate skipped") for n in r["notes"]))
+        self.assertIn("Eval gate skipped", aiaudit.to_markdown(r))
+        self.assertIn("eval gate: skipped", aiaudit.format_text(r))
+
+    def test_configured_suite_with_no_results_skips_the_gate(self):
+        ev = {"eval": {"results": "evals/results.json", "threshold": 0.9}}
+        (self.root / "prompts/system.txt").write_text("Changed.\n")
+        r = self.audit(ev)
+        self.assertEqual((hits(r, "AI006"), r["eval_gate"]["status"]), ([], "skipped"))
+        self.assertIn("no eval results recorded", r["eval_gate"]["reason"])
+        write(self.root, {"evals/results.json": ""})   # an empty file is no data either
+        self.assertEqual(self.audit(ev)["eval_gate"]["status"], "skipped")
+
+    def test_require_eval_makes_missing_data_fail(self):
+        (self.root / "prompts/system.txt").write_text("You are helpful and terse.\n")
+        r = self.audit({"require_eval": True})
+        f = hits(r, "AI006", "HIGH")
         self.assertEqual([x["file"] for x in f], ["prompts/system.txt"])
         self.assertIn("no eval suite configured", f[0]["message"])
+        self.assertEqual(r["eval_gate"]["status"], "failed")
+        self.assertEqual(r["status"], "blocked")
 
     def test_failing_or_stale_eval_results(self):
         ev = {"eval": {"results": "evals/results.json", "threshold": 0.9}}
@@ -359,15 +381,18 @@ class AI006EvalGate(unittest.TestCase):
         write(self.root, {"evals/results.json": {"passed": 19, "total": 20}})
         self.assertEqual(hits(self.audit({"eval": {"results": "evals/results.json", "threshold": 0.9}}),
                               "AI006"), [])
+        self.assertEqual(self.audit({"eval": {"results": "evals/results.json", "threshold": 0.9}})
+                         ["eval_gate"]["status"], "passed")
 
     def test_unrelated_change_needs_no_eval(self):
         (self.root / "README.md").write_text("changed\n")
         (self.root / "app.py").write_text("x = 2\n")
         self.assertEqual(hits(self.audit(), "AI006"), [])
+        self.assertEqual(self.audit({"require_eval": True})["eval_gate"]["status"], "not needed")
 
     def test_inline_prompt_and_model_changes_count(self):
         (self.root / "app.py").write_text('SYSTEM_PROMPT = "Be terse."\nMODEL = "claude-haiku-4-5-20251001"\n')
-        self.assertEqual([f["file"] for f in hits(self.audit(), "AI006")], ["app.py"])
+        self.assertEqual([f["file"] for f in hits(self.audit({"require_eval": True}), "AI006")], ["app.py"])
 
     def test_bad_ref_is_an_error(self):
         with self.assertRaises(aiaudit.AuditError):
@@ -897,6 +922,23 @@ class ActionStep(unittest.TestCase):
             p, o = self.step({"AUDIT_PATH": str(repo), "GITHUB_EVENT_NAME": "pull_request",
                               "GITHUB_EVENT_PATH": str(event), "CHANGED_FROM": "none"})
             self.assertEqual(o["status"], "pass")
+
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_no_eval_data_skips_the_gate_unless_required(self):
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t) / "repo"
+            shutil.copytree(CLEAN, repo)
+            (repo / "evals" / "results.json").unlink()      # the eval suite never recorded a result
+            git(repo, "init", "-q")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "base")
+            (repo / "prompts" / "system.md").write_text("Totally different prompt.\n")
+            p, o = self.step({"AUDIT_PATH": str(repo), "CHANGED_FROM": "HEAD"})
+            self.assertEqual((o["status"], o["rc"], o["eval-gate"]), ("pass", "0", "skipped"), p.stdout[-1500:])
+            self.assertIn("eval gate skipped", p.stdout)
+            p, o = self.step({"AUDIT_PATH": str(repo), "CHANGED_FROM": "HEAD", "REQUIRE_EVAL": "true"})
+            self.assertEqual((o["status"], o["eval-gate"]), ("blocked", "failed"), p.stdout[-1500:])
+            self.assertIn("AI006", p.stdout)
 
     def test_result_step(self):
         cases = [({"MODE": "ai-audit", "AI_RC": "0"}, 0), ({"MODE": "ai-audit", "AI_RC": "1"}, 1),
