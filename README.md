@@ -64,6 +64,7 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 | `ai-audit-path`, `ai-manifest` | `.`, `.redredoak-ai.json` there | folder to audit, policy file |
 | `ai-changed-from` | PR base / commit before the push | ref for the eval gate and prompt growth; `none` turns them off |
 | `ai-fail-on`, `ai-osv` | manifest (`HIGH`), `true` | lowest blocking AI-audit severity; OSV malicious-package lookup |
+| `ai-require-eval` | `false` | fail a prompt/model change that has no eval data; by default the eval gate is skipped (output `ai-eval-gate`) |
 | `mcp-audit`, `mcp-scanner`, `mcp-registry` | `true`, `true`, `true` | check the MCP servers the code calls ([MCP server report](#mcp-server-report-the-third-report)): our rules, Cisco AI Defense MCP Scanner, official MCP Registry |
 | `mcp-connect-remote` | `false` | also let the Cisco scanner connect to remote https MCP servers |
 | `mcp-scanner-api-key`, `mcp-scanner-llm-key`, `mcp-scanner-llm-model`, `mcp-scanner-llm-base-url` | none | optional, from secrets: Cisco AI Defense API analyzer; LLM analyzer and sandboxed npm/PyPI package scans |
@@ -413,7 +414,7 @@ codes: 0 pass, 1 blocked (a finding at or above `fail_on`), 2 error. Reports: `a
 | `AI003` secret-in-prompt | security | API keys, tokens, private keys, credentials in URLs, internal URLs, SSNs, card numbers, emails and phone numbers in prompt files and prompt strings (values are masked in reports) | CRITICAL / HIGH / MEDIUM |
 | `AI004` unvalidated-return-path | security | tool or API results returned to the model (`role: tool`, `tool_result`, `ToolMessage`) without schema validation | MEDIUM |
 | `AI005` excessive-agency | security | agent loops that call a model with no step cap, token/cost budget or timeout (`while True`, `while not done`, `itertools.count()`), and `max_iterations=None` | HIGH |
-| `AI006` eval-gate | reliability | with `--changed-from`: prompts, inline prompt strings or model names changed but no passing, fresh eval results | HIGH |
+| `AI006` eval-gate | reliability | with `--changed-from`: prompts, inline prompt strings or model names changed and the eval results fail, are invalid or are stale. With no eval data at all the gate is skipped unless `require_eval` is set | HIGH |
 | `AI007` version-pinning | reliability | `latest`/`-exp`/`-preview` model aliases, undated OpenAI aliases, model calls with no temperature, long prompts edited inline in code | MEDIUM / LOW |
 | `AI008` structured-output | reliability | model output parsed with regex, `split`, `json.loads` without a schema, or `eval` | MEDIUM / HIGH |
 | `AI009` fallback-path | reliability | model calls with no timeout and no try/except, retry decorator or fallback model | MEDIUM |
@@ -571,6 +572,7 @@ allowlist, the model inventory and the eval gate. Everything is optional:
      "data": ["support tickets", "de-identified PHI"]}
   ],
   "eval": {"results": "evals/results.json", "threshold": 0.9, "metric": "score"},
+  "require_eval": false,
   "prompt_growth_pct": 25,
   "max_prompt_tokens": 8000,
   "exclude": ["vendor/*"],
@@ -583,6 +585,11 @@ allowlist, the model inventory and the eval gate. Everything is optional:
 - The eval gate passes when the results file has `score` (or `pass_rate`, or `passed`/`total`)
   at or above `threshold` and is fresh: changed in the same diff, newer than the prompt change,
   or recording the current commit in `commit`. Run your evals first, then the audit.
+- No eval data (no `eval` section, or no results file yet, or an empty one) skips the gate: the
+  run is not failed, and the report says the gate was skipped and which changes went unevaluated.
+  Results that exist but fail, don't parse or are older than the change still fail the run. Set
+  `"require_eval": true` (or `ai-require-eval: true`, or `--require-eval`) to fail on missing data
+  too. The action output `ai-eval-gate` is `passed`, `failed`, `skipped`, `not-needed` or `off`.
 - `ai-inventory.json` lists every model (provider, version, files, data classes it touches) and
   every tool (capabilities, approval, audit logging): evidence for NIST AI RMF (Map / Govern)
   and ISO/IEC 42001 AI system inventories, regenerated on every run.
