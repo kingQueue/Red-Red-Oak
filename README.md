@@ -711,6 +711,11 @@ and prints the setup steps. Commit and push it. On every push to `develop`, `mai
    above. With several Dockerfiles each image gets its own name (`app`, `app-services-api`,
    ...), its own artifacts and its own fix branch.
 
+The scanned and fixed images are kept as artifacts for 7 days. An approval given later still
+works for **fix**: it rebuilds the image from the same commit (the fix rescans everything it
+builds) and notes that in the summary. A **push** approval never pushes an image nobody scanned,
+so after 7 days it stops with "artifact has expired": re-run all jobs, then approve again.
+
 Each app repository needs its own `redredoak-fix` and `redredoak-push` environments with a
 required reviewer (step 1 above). The Gemini key and the registry settings are optional. Without
 `REGISTRY_IMAGE` the images are named after the repository and are never pushed.

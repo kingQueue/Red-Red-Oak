@@ -497,5 +497,81 @@ class Workflows(unittest.TestCase):
         self.assertIn("if: steps.verify.outputs.rc == '0'", gate)
 
 
+
+def workflow_step(path: Path, name: str) -> str:
+    """The `run: |` script of the step called `name` in a workflow file (no YAML library needed)."""
+    lines = path.read_text().splitlines()
+    i = next(n for n, l in enumerate(lines) if l.strip() == f"- name: {name}")
+    while lines[i].strip() != "run: |":
+        i += 1
+    indent = len(lines[i]) - len(lines[i].lstrip()) + 2
+    body = []
+    for l in lines[i + 1:]:
+        if l.strip() and len(l) - len(l.lstrip()) < indent:
+            break
+        body.append(l[indent:])
+    return "\n".join(body) + "\n"
+
+
+class ExpiredImageArtifact(unittest.TestCase):
+    """A late approval finds the scan job's image artifact deleted: the fix job rebuilds the
+    image (it rescans everything it builds); a push job pushes nothing and says why."""
+    GATE = Path(__file__).parent / ".github/workflows/scan-gate.yml"
+
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.dir = Path(self.t.name)
+        bin_ = self.dir / "bin"
+        bin_.mkdir()
+        (bin_ / "docker").write_text('#!/bin/sh\ncat >/dev/null 2>&1 <&0 &\necho "docker $*" >> "$CALLS"\n')
+        (bin_ / "docker").chmod(0o755)
+        self.calls = self.dir / "calls"
+        self.summary = self.dir / "summary"
+
+    def tearDown(self):
+        self.t.cleanup()
+
+    def run_step(self, name, archive=None):
+        if archive:
+            subprocess.run(["sh", "-c", f"echo image | gzip > {archive}"], cwd=self.dir, check=True)
+        env = dict(os.environ, PATH=f"{self.dir / 'bin'}:{os.environ['PATH']}", CALLS=str(self.calls),
+                   IMAGE="registry.example/app:abc", DOCKERFILE="app/Dockerfile", CONTEXT="",
+                   GITHUB_SHA="abc123", GITHUB_STEP_SUMMARY=str(self.summary))
+        p = subprocess.run(["bash", "-e", "-c", workflow_step(self.GATE, name)], cwd=self.dir, env=env,
+                           capture_output=True, text=True)
+        calls = self.calls.read_text().splitlines() if self.calls.exists() else []
+        return p, calls
+
+    def test_fix_loads_the_saved_image(self):
+        p, calls = self.run_step("Load the scanned image (rebuild it if the artifact expired)", "image.tar.gz")
+        self.assertEqual((p.returncode, calls), (0, ["docker load"]), p.stderr)
+        self.assertFalse((self.dir / "image.tar.gz").exists())
+
+    def test_fix_rebuilds_when_the_artifact_expired(self):
+        p, calls = self.run_step("Load the scanned image (rebuild it if the artifact expired)")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(calls, ["docker build -f app/Dockerfile -t registry.example/app:abc app"])
+        self.assertIn("::warning::The scanned image artifact has expired", p.stdout)
+        self.assertIn("rebuilt from `abc123`", self.summary.read_text())
+
+    def test_push_jobs_stop_when_the_artifact_expired(self):
+        for step, what in (("Load the scanned image", "scanned image"), ("Load the fixed image", "fixed image")):
+            with self.subTest(step):
+                p, calls = self.run_step(step)
+                self.assertEqual((p.returncode, calls), (1, []))
+                self.assertIn(f"::error::The {what} artifact has expired", p.stdout)
+                self.assertIn("nothing was pushed", p.stdout)
+
+    def test_push_jobs_load_the_saved_image(self):
+        p, calls = self.run_step("Load the fixed image", "fixed.tar.gz")
+        self.assertEqual((p.returncode, calls), (0, ["docker load"]), p.stderr)
+
+    def test_downloads_may_fail_and_images_are_kept_a_week(self):
+        gate = self.GATE.read_text()
+        self.assertEqual(gate.count("continue-on-error: true"), 3)
+        self.assertEqual(gate.count("retention-days: 7"), 2)
+        self.assertNotRegex(gate, r"retention-days: 3\n")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
