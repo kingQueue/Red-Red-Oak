@@ -50,6 +50,7 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 | Input | Default | |
 |---|---|---|
 | `mode` | `scan` | `scan`, `fix` (repair, rebuild, rescan, verify, retag), or `ai-audit` (only the [AI audit](#ai-audit-llm-and-agent-code-plus-malicious-dependencies), no Docker) |
+| `only-changed` | `false` | scan only what changed since the last passing run ([Changed parts only](#changed-parts-only)) |
 | `image` | built from `dockerfile` | an image already on the runner |
 | `dockerfile` / `context` | `Dockerfile` / its folder | |
 | `build` | `auto` | `auto` (build if missing), `always`, `never` |
@@ -70,7 +71,7 @@ Two ways, both free on public repositories, both running entirely on GitHub's ru
 | `mcp-scanner-api-key`, `mcp-scanner-llm-key`, `mcp-scanner-llm-model`, `mcp-scanner-llm-base-url` | none | optional, from secrets: Cisco AI Defense API analyzer; LLM analyzer and sandboxed npm/PyPI package scans |
 | `owasp-pr-comment`, `github-token` | `false`, `github.token` | also post the [OWASP report](#owasp-report-the-secondary-report) as a pull-request comment (needs `pull-requests: write`) |
 
-Outputs: `status` (`pass`, `blocked`, `fixed`, `not-fixed`, `error`), `exit-code` (0/1/2),
+Outputs: `status` (`pass`, `skipped`, `blocked`, `fixed`, `not-fixed`, `error`), `exit-code` (0/1/2),
 `image`, `changed-files`, `reports-dir` (JSON reports, worth uploading as an artifact), and for
 the AI audit `ai-status`, `ai-findings`, `ai-blocking`, `ai-sarif`, plus the OWASP report:
 `owasp-status` (`pass`/`fail`), `owasp-failing` (e.g. `A05:2025,LLM01:2026`), `owasp-report` (Markdown)
@@ -99,6 +100,37 @@ and `owasp-html`, and the MCP server report: `mcp-status` (`pass`/`warn`/`fail`/
 
 For the eval gate on pull requests, check out with `fetch-depth: 0` (or let the action fetch the
 base commit) and run your eval suite before this step so it can find a fresh results file.
+
+#### Changed parts only
+
+`only-changed: true` compares the code with the last commit whose run of the same workflow **passed**
+on that branch (for a pull request, on its base branch). A failed or cancelled run hides nothing: its
+changes stay in scope until a run passes.
+
+- **Image:** built and scanned only when a Dockerfile, a dependency file, a shell script or a bundled
+  package changed. Otherwise `status` is `skipped`, which counts as a pass.
+- **Code:** findings are reported only in changed files. The rest of the project is still read for
+  context, and the report says how many code findings it left out.
+- **Dependencies:** only packages that were added or whose version changed are checked.
+
+Everything is scanned when there is no passing run yet, when the workflow or a policy file changed,
+in fix mode, and in manual or scheduled runs. It doesn't see new vulnerabilities in packages you
+already use, or new versions that an unpinned dependency picks up. Run the workflow by hand, on a
+schedule, or scan each release in full to catch those.
+
+```yaml
+permissions:
+  contents: read
+  actions: read                   # to find the last passing run
+steps:
+  - uses: actions/checkout@v5
+    with:
+      fetch-depth: 0
+  - uses: kingQueue/Red-Red-Oak@v1
+    with:
+      only-changed: true
+      ai-audit: true
+```
 
 **B. The full approval pipeline** (finds every Dockerfile, skips repositories without one, and
 waits for you before fixing or pushing). Add this as `.github/workflows/redredoak.yml`, or run
@@ -776,6 +808,7 @@ python test_autopatch.py
 python test_ci.py
 python test_aiaudit.py
 python test_owasp.py
+python test_scope.py
 python test_mcp.py        # one test also runs the real Cisco scanner when it is installed
 python test_fixtests.py   # generated tests for dependency repairs, run for real
 ```

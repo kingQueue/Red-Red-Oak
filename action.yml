@@ -11,6 +11,13 @@ inputs:
       scan (scan + root-cause report), fix (also repair, rebuild, rescan, verify), or ai-audit
       (only the AI/agent code audit and the dependency check: no image, no Docker)
     default: scan
+  only-changed:
+    description: >-
+      scan only what changed since the last run of this workflow that passed (true/false): the image
+      only when a Dockerfile, dependency or package file changed, and code findings only in changed
+      files and new or updated dependencies. Manual and scheduled runs still scan everything.
+      Needs `actions: read` and fetch-depth 0
+    default: "false"
   image:
     description: image to scan. Empty = build `dockerfile` as redredoak-local:<sha>
     default: ""
@@ -145,7 +152,7 @@ inputs:
 
 outputs:
   status:
-    description: pass, blocked, fixed, not-fixed or error (in ai-audit mode, the AI audit's status)
+    description: pass, skipped (only-changed), blocked, fixed, not-fixed or error (in ai-audit mode, the AI audit's status)
     value: ${{ steps.run.outputs.status || steps.ai.outputs.status }}
   exit-code:
     description: 0 pass or fixed, 1 still blocked, 2 error (in ai-audit mode, the AI audit's)
@@ -242,8 +249,21 @@ runs:
         echo "REDREDOAK_CONFIG=$RUNNER_TEMP/redredoak.config.json" >> "$GITHUB_ENV"
         echo "REDREDOAK_NO_BANNER=1" >> "$GITHUB_ENV"
 
+    - name: Find what changed
+      id: scope
+      shell: bash
+      env:
+        ONLY_CHANGED: ${{ inputs.only-changed }}
+        MODE: ${{ inputs.mode }}
+        IMAGE_INPUT: ${{ inputs.image }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        CONFIG: ${{ inputs.config }}
+        MANIFEST: ${{ inputs.ai-manifest }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: python "$GITHUB_ACTION_PATH/scan_scope.py" >> "$GITHUB_OUTPUT"
+
     - name: Build
-      if: inputs.mode != 'ai-audit'
+      if: inputs.mode != 'ai-audit' && steps.scope.outputs.container != 'false'
       shell: bash
       env:
         IMAGE: ${{ steps.prep.outputs.image }}
@@ -278,7 +298,17 @@ runs:
         TEST_CMD: ${{ inputs.test-cmd }}
         GENERATED_TESTS: ${{ inputs.generated-tests }}
         SUMMARY: ${{ inputs.job-summary }}
+        SCAN: ${{ steps.scope.outputs.container }}
+        SCOPE: ${{ steps.scope.outputs.reason }}
       run: |
+        if [ "$SCAN" = false ]; then
+          { echo "rc=0"; echo "status=skipped"; echo "changed=false"; } >> "$GITHUB_OUTPUT"
+          echo "::notice title=Red Red Oak::$SCOPE"
+          if [ "$SUMMARY" = true ]; then
+            printf '## ⚪ Red Red Oak container scan: SKIPPED\n\n%s.\n\n' "$SCOPE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit 0
+        fi
         ctx="${CONTEXT:-$(dirname "$DOCKERFILE")}"
         args=(run "$IMAGE" -f "$DOCKERFILE" --context "$ctx" --no-progress)
         if [ "$MODE" = scan ]; then
@@ -355,6 +385,7 @@ runs:
         AUDIT_PATH: ${{ inputs.ai-audit-path }}
         MANIFEST: ${{ inputs.ai-manifest }}
         CHANGED_FROM: ${{ inputs.ai-changed-from }}
+        SCOPE_BASE: ${{ steps.scope.outputs.base }}
         AI_FAIL_ON: ${{ inputs.ai-fail-on }}
         OSV: ${{ inputs.ai-osv }}
         SUMMARY: ${{ inputs.job-summary }}

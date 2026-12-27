@@ -352,6 +352,21 @@ def collect(root: Path, excluded=lambda rel: False) -> tuple[list[dict], list[st
     return deps, sources
 
 
+def only_new(deps: list[dict], changed: set[str], base_text) -> list[dict]:
+    """The dependencies that were added, or whose version changed, in the changed files.
+    `base_text(rel)` gives a file's earlier text, or None when it did not exist."""
+    before: dict[str, set] = {}
+    for rel in {d["file"] for d in deps} & changed:
+        parser = next(p for rx, p, _ in PARSERS if rx.search(rel))
+        try:
+            old = parser(base_text(rel) or "", rel)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            old = []  # unreadable before: treat everything in it as new
+        before[rel] = {(d["eco"], d["key"], d["version"], d["spec"]) for d in old}
+    return [d for d in deps if d["file"] in before
+            and (d["eco"], d["key"], d["version"], d["spec"]) not in before[d["file"]]]
+
+
 # --------------------------------------------------------------------------- OSV
 
 def _post(url, body, timeout=20):
@@ -436,6 +451,9 @@ def typosquat_of(dep: dict) -> str | None:
 
 def check(root: Path, auditor, use_osv: bool = True, lookup=None) -> dict:
     deps, sources = collect(root, getattr(auditor, "excluded", lambda rel: False))
+    changed = getattr(auditor, "scope", None)
+    if changed is not None:
+        deps = only_new(deps, changed, auditor.base_text)
     known = {(k["eco"], norm(k["name"], k["eco"])): k for k in KNOWN}
     hits: dict[tuple, dict] = {}
 

@@ -32,6 +32,7 @@ jobs:
           python test_aiaudit.py
           python test_fixtests.py
           python test_owasp.py
+          python test_scope.py
           python -m venv /tmp/mcpscan && /tmp/mcpscan/bin/pip install --quiet "cisco-ai-mcp-scanner==4.8.9"
           MCP_SCANNER_BIN=/tmp/mcpscan/bin/mcp-scanner python test_mcp.py
 

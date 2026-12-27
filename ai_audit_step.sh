@@ -43,7 +43,10 @@ while [ -e "$out" ]; do out="$REPORTS/ai-audit-$n"; n=$((n + 1)); done
 REPORTS="$out"
 mkdir -p "$REPORTS"
 ref="${CHANGED_FROM:-}"
-if [ "$ref" = none ]; then
+only=false
+if [ -n "${SCOPE_BASE:-}" ]; then  # only-changed: the last passing commit (scan_scope.py)
+  ref="$SCOPE_BASE"; only=true
+elif [ "$ref" = none ]; then
   ref=""
 elif [ -z "$ref" ] && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "${GITHUB_EVENT_PATH}" ]; then
   ref="$(python3 - <<'PY'
@@ -68,6 +71,7 @@ fi
 args=("$HERE/aiaudit.py" "${AUDIT_PATH:-.}" --out "$REPORTS" --json)
 [ -n "${MANIFEST:-}" ] && args+=(--manifest "$MANIFEST")
 [ -n "$ref" ] && args+=(--changed-from "$ref")
+[ "$only" = true ] && [ -n "$ref" ] && args+=(--only-changed)
 [ -n "${AI_FAIL_ON:-}" ] && args+=(--fail-on "$AI_FAIL_ON")
 [ "${OSV:-true}" = false ] && args+=(--offline)
 [ "${SUMMARY:-true}" = true ] && args+=(--summary)

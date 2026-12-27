@@ -1169,7 +1169,7 @@ def check_prompt_file(a: "Auditor", rel: str, text: str):
 
 def git(root: Path, *args: str) -> str | None:
     try:
-        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+        r = subprocess.run(["git", "-c", "core.quotepath=off", "-C", str(root), *args], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1179,7 +1179,9 @@ def git(root: Path, *args: str) -> str | None:
 def changed_files(root: Path, ref: str) -> list[str]:
     if git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") is None:
         raise AuditError(f"--changed-from: cannot resolve {ref!r} in {root} (fetch it first)")
-    out = git(root, "diff", "--name-only", "--relative", ref) or ""
+    out = git(root, "diff", "--name-only", "--no-renames", "--relative", ref)
+    if out is None:
+        raise AuditError(f"--changed-from: git diff against {ref!r} failed in {root}")
     new = git(root, "ls-files", "--others", "--exclude-standard") or ""
     return sorted({x.strip() for x in (out + "\n" + new).splitlines() if x.strip()})
 
@@ -1201,8 +1203,20 @@ PROMPT_CHANGE_RE = re.compile(r"(prompt|system|instruction|messages|model\s*[=:]
 
 class Auditor:
     def __init__(self, root: Path, cfg: dict, changed_from: str | None = None, osv_lookup=None,
-                 container: str | None = None):
+                 container: str | None = None, only_changed: bool = False):
         self.root, self.cfg, self.changed_from = root, cfg, changed_from
+        if only_changed and not changed_from:
+            raise AuditError("--only-changed needs --changed-from REF")
+        self.scope: set[str] | None = set(changed_files(root, changed_from)) if only_changed else None
+        self.out_of_scope = 0
+        # These files decide how every other file is judged (tool allowlist, live routes).
+        for rel in sorted(self.scope or ()):
+            if rel == MANIFEST_NAME or rel == cfg.get("manifest_rel") or re.search(r"(^|/)urls(_\w+)?\.py$", rel):
+                self.scope = None
+                break
+        self.scope_note = "" if not only_changed else (
+            f"only the {len(self.scope)} file(s) changed since {changed_from} are reported" if self.scope is not None
+            else f"{rel} changed, which affects other files, so all code is reported")
         self.container = container
         self.mcp_registry = None   # tests inject fakes for the MCP Registry and the Cisco scanner
         self.mcp_runner = None
@@ -1345,6 +1359,8 @@ class Auditor:
         if self.changed_from:
             self.diff_checks()
         self.mcp_data = {}
+        if self.scope is not None and not self.scope & set(self.files):
+            self.cfg["mcp"] = False  # no audited file changed, so no MCP server or tool did
         if self.cfg.get("mcp", True):
             self.mcp_data = mcpaudit.check(self.root, self, self.cfg, registry=self.mcp_registry,
                                            runner=self.mcp_runner)
@@ -1456,6 +1472,9 @@ class Auditor:
                 self.add("AI006", rel, 1, f"prompt/model change (vs {ref}) with no passing eval run: {why}",
                          "HIGH")
 
+    def base_text(self, rel: str) -> str | None:
+        return base_text(self.root, self.changed_from, rel)
+
     def _py_prompts(self, rel, text) -> dict[str, tuple[int, str]]:
         try:
             tree = ast.parse(text)
@@ -1542,6 +1561,16 @@ class Auditor:
 
     def result(self) -> dict:
         today = dt.date.today()
+        if self.scope is not None:
+            # The whole project is still read, because a changed file is judged in its context.
+            shown = [f for f in self.findings if f["file"] in self.scope]
+            self.out_of_scope = len({(f["rule"], f["file"], f["line"], f["message"]) for f in self.findings
+                                     if f["file"] not in self.scope and not self.suppressed_inline(f)
+                                     and not self.ignore_entry(f, today)})
+            self.findings = shown
+        if self.scope_note:
+            self.notes.append(f"changed files only: {self.scope_note}" + (
+                f"; {self.out_of_scope} finding(s) in unchanged files left out" if self.out_of_scope else ""))
         seen, kept, supp = set(), [], []
         for f in sorted(self.findings, key=lambda x: (-RANK[x["severity"]], x["rule"], x["file"], x["line"])):
             key = (f["rule"], f["file"], f["line"], f["message"])
@@ -1581,6 +1610,7 @@ class Auditor:
             "tools": [{"name": t["name"], "file": t["file"], "line": t["line"], "caps": sorted(t["caps"]),
                        "approval": t["gated"], "audit_log": t["logged"]} for t in self.tools.values()],
             "prompts": self.prompts, "changed_from": self.changed_from,
+            "only_changed": self.scope_note or None, "out_of_scope": self.out_of_scope,
             "changed_prompt_files": getattr(self, "changed_prompts", []),
             "supply_chain": self.supply, "notes": self.notes, "eval_gate": self.eval_gate,
             "owasp": None, "mcp": None,
@@ -1613,6 +1643,10 @@ def load_manifest(root: Path, path: str | None = None) -> dict:
             raise AuditError(f"{p}: must be a JSON object")
         cfg.update(data)
         cfg["manifest"] = str(p)
+        try:
+            cfg["manifest_rel"] = p.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            pass  # outside the audited folder
     elif path:
         raise AuditError(f"manifest not found: {path}")
     cfg["fail_on"] = str(cfg["fail_on"]).upper()
@@ -1624,12 +1658,12 @@ def load_manifest(root: Path, path: str | None = None) -> dict:
 
 
 def audit(root, manifest: dict | None = None, changed_from: str | None = None, osv_lookup=None,
-          container: str | None = None, mcp_registry=None, mcp_runner=None) -> dict:
+          container: str | None = None, mcp_registry=None, mcp_runner=None, only_changed: bool = False) -> dict:
     root = Path(root).resolve()
     cfg = manifest if manifest is not None else load_manifest(root)
     for k, v in DEFAULTS.items():
         cfg.setdefault(k, v)
-    a = Auditor(root, cfg, changed_from, osv_lookup, container)
+    a = Auditor(root, cfg, changed_from, osv_lookup, container, only_changed)
     a.mcp_registry, a.mcp_runner = mcp_registry, mcp_runner
     return a.run()
 
@@ -1718,6 +1752,9 @@ def to_markdown(r: dict) -> str:
     out = [f"## {icon} Red Red Oak AI audit: {'BLOCKED' if r['blocking'] else 'PASS'}", "",
            f"{r['files_scanned']} file(s) scanned, {len(r['findings'])} finding(s), "
            f"{r['blocking']} blocking (fail on {r['fail_on']}).", ""]
+    if r.get("only_changed"):
+        left = f" {r['out_of_scope']} finding(s) in unchanged files left out." if r["out_of_scope"] else ""
+        out += [f"Changed files only: {r['only_changed']}.{left}", ""]
     eg = r.get("eval_gate") or {}
     if eg.get("status") == "skipped":
         out += [f"Eval gate skipped: {eg['reason']}. Prompt/model changes were not evaluated "
@@ -1772,6 +1809,8 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--manifest", help=f"policy/allowlist/inventory file (default: PATH/{MANIFEST_NAME})")
     p.add_argument("--changed-from", metavar="REF",
                    help="git ref to diff against: turns on the eval gate (AI006) and prompt growth (AI010)")
+    p.add_argument("--only-changed", action="store_true",
+                   help="report only files changed since --changed-from, and only dependencies added or updated since")
     p.add_argument("--fail-on", type=str.upper, choices=SEVERITIES, help="lowest severity that blocks")
     p.add_argument("--include-tests", action="store_true", help="also apply every rule to test files")
     p.add_argument("--no-supply-chain", action="store_true", help="skip the dependency check (SC001/SC002)")
@@ -1817,7 +1856,8 @@ def cmd_ai_audit(a, cfg: dict | None = None) -> int:
             m["mcp_connect_remote"] = True
         if getattr(a, "require_eval", False):
             m["require_eval"] = True
-        r = audit(root, m, a.changed_from, container=getattr(a, "container_status", None))
+        r = audit(root, m, a.changed_from, container=getattr(a, "container_status", None),
+                  only_changed=getattr(a, "only_changed", False))
     except AuditError as e:
         print(f"[ERROR] {e}", file=sys.stderr)
         return 2
