@@ -1,0 +1,34 @@
+name: PR description
+
+# Gives every pull request a description. When nobody wrote one, it is made from the commits and
+# kept up to date as commits are added. A description a person wrote is never changed.
+# Run it by hand to fill in older pull requests that have none.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-description-${{ github.event.pull_request.number || 'all' }}
+  cancel-in-progress: true
+
+jobs:
+  describe:
+    name: Describe the change
+    # A pull request from a fork gets a read-only token, so it cannot be edited here.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/describe_pr.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
